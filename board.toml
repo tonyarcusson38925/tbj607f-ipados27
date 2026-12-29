@@ -43,6 +43,11 @@ archives = [
   "build-link-stubs.py",
 ]
 
+[os_overrides."ipados-27.0.1-24A446"]
+# Suspend profile regression_policy until stage-2 legacy display (IOMobileFramebufferLegacy) is wired;
+# matches UniXNU/vermeer-qusno1 stage-1 practice. Stubs remain recorded in kernel/kernel.macho.json.
+remove = ["kernel.prelink.regression_policy"]
+
 [device_tree]
 # TBD in Stage 1 (derived from sm7225-lenovo-tb-j607f.dts without any real MAC/BD addresses).
 source = "device:dts/tbj607f.dts"
