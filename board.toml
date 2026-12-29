@@ -41,7 +41,6 @@ archives = [
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "build-link-stubs.py",
-  "build-qcom-usb-debug.py",
 ]
 
 [device_tree]
