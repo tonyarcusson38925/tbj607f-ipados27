@@ -1,13 +1,19 @@
 # Lenovo TB-J607F (SM7225 / lagoon) non-PAC patch series for xnu-12377.121.6 (iPadOS 27.0.1 / 24A446).
-# Ported from AKhilRaghav0/UniXNU-gts7xlwifi-ipados27 patches/xnu-12377/apollo/.
-# Excluded intentionally:
-#   - AppSync / signature verification bypasses
-#   - SM8250-only UFS hooks (apollo-bindfs-authorized, apollo-owner-cache*, apollo-owner-root-policy, apollo-signature-storage)
-#   - SM8250/T970 board-specific drivers (t970-audio, t970-wifi, t970-pen, t970-qcom-usb-debug-*, etc.)
-#   - apollo-exec-trace / apollo-hot-paths non-nopac hunks (only libcorecrypto seal hunk is ported cleanly below)
-#   - apollo-sigp-race.patch (requires sheng_sigp_recovered from UniXNU-sheng; kept in apollo/ for reference)
-#   - apollo-debug-ack.patch (calls bootlog_stage; safe on 19.2 MHz SM7225 once apollo-bootlog.patch is applied)
+# Base iPadOS 27 bring-up prerequisites from gts7xlwifi/apollo/sheng (safe, zero qfprom0/icc_osm_l3):
+apollo/sheng/zzye-sheng-cpu-idle.patch
+apollo/sheng/source-storage-runtime.patch
+apollo/sheng/zzzz-sheng-ipados27-bringup.patch
+apollo/sheng/vmwait-dyld-pager-source-release.patch
+apollo/sheng/zzzzzz-sheng-latency-trace.patch
+apollo/sheng/zzzzzzzz-sheng-exit-latency.patch
+apollo/sheng/zzzzzzzzz-sheng-unnest-trace.patch
+apollo/sheng/sheng-main-thread-profile.patch
+apollo/sheng/sheng-cache-input-diagnostic.patch
+apollo/sheng/sheng-bluetooth-exit-diagnostic.patch
+apollo/sheng/zzzzzzzzzz-sheng-sigp-reinit-assert.patch
+apollo/sheng/zzzzzzzzzzz-sheng-edge-matrix.patch
 
+# Non-PAC arm64e stack from gts7xlwifi/apollo:
 apollo/nopac-upstream-clang-ptrauth-null.patch
 apollo/nopac-native-keys.patch
 apollo/apollo-bootlog.patch
@@ -20,6 +26,4 @@ apollo/apollo-nopac-corecrypto-seal.patch
 apollo/apollo-debug-ack.patch
 
 # Additive SM7225 (Cortex-A77 / Cortex-A55) ISA compatibility & FPSR/counter fixes:
-# Adds LDAPR (FEAT_LRCPC), LDAPUR/STLUR (FEAT_LRCPC2), FRINTTS (FEAT_FRINTTS, pure integer),
-# FJCVTZS FPSR (IOC/IXC/IDC) sync, and nopac_emulate_branch counter increment.
 tbj607f-a77-isa-compat.patch
