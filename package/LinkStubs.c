@@ -12,12 +12,7 @@ void boot_progress_poll(void) {}
 void native_touch_probe(void) {}
 void native_backlight_probe(void) {}
 
-// Placeholder until com.apple.kec.corecrypto or source-storage archive is linked.
-int corecrypto_kext_start(void *info, void *data) {
-    (void)info;
-    (void)data;
-    return 0;
-}
+// Prelinked com.apple.kec.corecrypto provides corecrypto_kext_start (CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked").
 
 int native_ram_block_gpu_addon(const uint8_t **addon, uint64_t *bytes) {
     if (addon) {
