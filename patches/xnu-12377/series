@@ -1,19 +1,13 @@
-# Lenovo TB-J607F (SM7225 / lagoon) non-PAC patch series for xnu-12377.121.6 (iPadOS 27.0.1 / 24A446).
-# Base iPadOS 27 bring-up prerequisites from gts7xlwifi/apollo/sheng (safe, zero qfprom0/icc_osm_l3):
-apollo/sheng/zzye-sheng-cpu-idle.patch
-apollo/sheng/source-storage-runtime.patch
-apollo/sheng/zzzz-sheng-ipados27-bringup.patch
-apollo/sheng/vmwait-dyld-pager-source-release.patch
-apollo/sheng/zzzzzz-sheng-latency-trace.patch
-apollo/sheng/zzzzzzzz-sheng-exit-latency.patch
-apollo/sheng/zzzzzzzzz-sheng-unnest-trace.patch
-apollo/sheng/sheng-main-thread-profile.patch
-apollo/sheng/sheng-cache-input-diagnostic.patch
-apollo/sheng/sheng-bluetooth-exit-diagnostic.patch
-apollo/sheng/zzzzzzzzzz-sheng-sigp-reinit-assert.patch
-apollo/sheng/zzzzzzzzzzz-sheng-edge-matrix.patch
+# Lenovo TB-J607F (SM7225 / lagoon) minimal non-PAC patch series for xnu-12377.121.6 (iPadOS 27.0.1 / 24A446).
+# Rebased onto exact UniXNU arch (100) + soc (1) + os/ipados-27.0.1-24A446 (7) base.
+#
+# Dropped apollo/sheng/* patches (conflicted on kern_exec.c:8141, vm_dyld_pager.c, exception.c, sched_clutch.c;
+# not required by the non-PAC stack; kept untouched under apollo/sheng/ for reference only).
+# Excluded intentionally:
+#   - AppSync / signature verification bypasses
+#   - SM8250-only UFS/T970 drivers and non-nopac apollo-hot-paths hunks
+#   - apollo-sigp-race.patch (requires sheng_sigp_recovered; kept under apollo/ for reference)
 
-# Non-PAC arm64e stack from gts7xlwifi/apollo:
 apollo/nopac-upstream-clang-ptrauth-null.patch
 apollo/nopac-native-keys.patch
 apollo/apollo-bootlog.patch

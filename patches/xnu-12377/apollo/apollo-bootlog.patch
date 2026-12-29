@@ -639,14 +639,14 @@ index 9561134..b3df189 100644
  /*
   * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
   *
-@@ -3029,6 +3030,7 @@ sleh_irq(arm_saved_state_t *state)
+@@ -3013,6 +3014,7 @@ sleh_irq(arm_saved_state_t *state)
  
  
  	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 +	bootlog_poll();
  	boot_progress_irq(get_saved_state_pc(state), get_saved_state_cpsr(state), get_saved_state_sp(state));
- 	/* per-interrupt sampling off: boots with it and the Edge matrix stalled after the data disk started (cause not isolated) */
  
+ #if USE_APPLEARMSMP
 @@ -3094,6 +3096,7 @@ sleh_fiq(arm_saved_state_t *state)
  #endif /* FIQ_PMI */
  
