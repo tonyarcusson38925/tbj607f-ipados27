@@ -1,0 +1,7 @@
+# Local UniXNU feeds for TB-J607F (SM7225 / lagoon)
+# Kept standalone inside the device repository with zero proprietary files.
+
+[[source]]
+name = "sm7225"
+kind = "soc"
+local = "socs/sm7225"

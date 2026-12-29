@@ -1,0 +1,16 @@
+# Local SoC layer for Qualcomm SM7225 (Snapdragon 750G / lagoon, ARMv8.2-A non-PAC).
+
+[soc]
+name = "sm7225"
+description = "Qualcomm SM7225 (Snapdragon 750G / lagoon, Adreno 619)"
+family = "qcom"
+arch = "arm64e"
+page_size = 4096
+
+[kernel]
+patch_series = ["soc:patches/xnu-12377/series"]
+
+[adt]
+[adt.root]
+[adt.root.u32]
+"clock-frequency" = 19200000
