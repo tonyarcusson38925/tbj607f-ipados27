@@ -242,6 +242,15 @@ jobs:
             export UNIXNU_IOS_VERSION=27.0
             export UNIXNU_XNU_DARWIN=25.5.0
             export UNIXNU_XNU_VERSION=12377.121.6
+            # Allow auto-stubbing ArmCpu's optional arm64_platform_* hooks in the RELEASE comparison kernel.
+            python3 -c '
+            from pathlib import Path
+            p = Path("scripts/build-fileset-release-reference.py")
+            t = p.read_text()
+            old = "boot_progress_[a-z0-9_]+"
+            assert old in t, "regex not found"
+            p.write_text(t.replace(old, old + "|arm64_platform_[a-z0-9_]+", 1))
+            '
             python3 scripts/build-fileset-release-reference.py --tree . --lto
           )
           echo "== Running prelink =="
