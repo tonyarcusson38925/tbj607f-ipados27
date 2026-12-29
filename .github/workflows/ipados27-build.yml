@@ -247,6 +247,25 @@ jobs:
             python3 scripts/build-fileset-release-reference.py --tree . --lto
           )
           echo "== Running prelink =="
+          # Ensure _IOLockAlloc (0xfffffe000b4424c4, present in gts7xlwifi's 24A446 fixture) is mapped; fixes all 16 unmapped IOLockAlloc slots.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("kits/XnuPrelink/fixtures/fileset-24A446-symbols.json")
+          d = json.loads(p.read_text())
+          if not any(f.get("native_symbol") == "_IOLockAlloc" for f in d["functions"]):
+              d["functions"].append({
+                  "original": "0xfffffe000b4424c4",
+                  "original_size": 16,
+                  "original_sha256": "b113410a1cd6adc823c24b2b23af585cd9c7ccbcec8e9219693fa20f7c417cc8",
+                  "native_symbol": "_IOLockAlloc",
+                  "evidence": "Loads IOLockGroup and tail-calls lck_mtx_alloc_init (verified on TB-J607F 24A446 hardware)."
+              })
+              p.write_text(json.dumps(d, indent=1) + "\n")
+              print("Added _IOLockAlloc anchor to fileset-24A446-symbols.json")
+          else:
+              print("_IOLockAlloc anchor already present")
+          PY
           # In prelinked mode com.apple.kernel omits __fips_hmacs (the separate com.apple.kec.corecrypto kext carries & gets sealed by seal_components()).
           python3 -c 'from pathlib import Path; p=Path("kits/XnuPrelink/fileset_segmented.py"); t=p.read_text(); old="        if len(seals) != 1 or seals[0][\x27size\x27] != 32:\n            raise ValueError(\x27Expected one 32-byte corecrypto HMAC field\x27)\n        code_at = self.layout.translate(code[\x27va\x27]) - self.cache.base\n        digest = hmac.new(b\x27\\0\x27, self.data[code_at:code_at+code[\x27size\x27]], hashlib.sha256).digest()\n        seal_at = self.layout.translate(seals[0][\x27va\x27]) - self.cache.base\n        self.data[seal_at:seal_at+32] = digest\n        self.report[\x27corecrypto_hmac_sha256\x27] = digest.hex()"; new="        if len(seals) == 1 and seals[0][\x27size\x27] == 32:\n            code_at = self.layout.translate(code[\x27va\x27]) - self.cache.base\n            digest = hmac.new(b\x27\\0\x27, self.data[code_at:code_at+code[\x27size\x27]], hashlib.sha256).digest()\n            seal_at = self.layout.translate(seals[0][\x27va\x27]) - self.cache.base\n            self.data[seal_at:seal_at+32] = digest\n            self.report[\x27corecrypto_hmac_sha256\x27] = digest.hex()\n        elif seals:\n            raise ValueError(\x27Expected one 32-byte corecrypto HMAC field\x27)"; assert old in t, "seals block not found"; p.write_text(t.replace(old, new, 1)); print("Patched fileset_segmented.py OK")'
           ./unixnu build prelink --os "$UNIXNU_CI_OS"

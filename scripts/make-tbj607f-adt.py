@@ -194,9 +194,9 @@ def build_tbj607f_adt(
         raise ValueError(f"invalid psci_method: {psci_method!r}")
 
     cpu_regs = validate_cpu_regs(cpu_regs_str)
-    seed = random_seed if random_seed is not None else os.urandom(64)
-    if len(seed) != 64:
-        raise ValueError("random_seed must be exactly 64 bytes")
+    seed = random_seed if random_seed is not None else os.urandom(256)
+    if len(seed) != 256:
+        raise ValueError("random_seed must be exactly 256 bytes")
 
     cpus = [
         adt_node(
@@ -325,6 +325,9 @@ def build_tbj607f_adt(
                         "intc",
                         [
                             ("compatible", b"arm,gic-v3\0"),
+                            ("interrupt-controller", b""),
+                            ("#interrupt-cells", struct.pack("<I", 3)),
+                            ("AAPL,phandle", struct.pack("<I", 1)),
                             (
                                 "reg",
                                 struct.pack(
@@ -345,6 +348,7 @@ def build_tbj607f_adt(
                         [
                             ("compatible", b"arm,armv8-timer\0"),
                             ("clock-frequency", struct.pack("<I", TIMEBASE)),
+                            ("interrupt-parent", struct.pack("<I", 1)),
                             (
                                 "interrupts",
                                 struct.pack(
@@ -404,7 +408,7 @@ def run_self_test() -> int:
 
     blob = build_tbj607f_adt(
         unique_chip_id=0x0011223344556677,
-        random_seed=b"\x42" * 64,
+        random_seed=b"\x42" * 256,
         trust_cache=True,
     )
     expect("adt::aligned_4b", len(blob) % 4 == 0, f"len={len(blob)}")
@@ -447,10 +451,14 @@ def run_self_test() -> int:
     expect("intc::gicd", ARMIO_BASE + gd == GIC_DIST and gds == GIC_DIST_SIZE)
     expect("intc::gicr", ARMIO_BASE + gr == GIC_REDIST and grs == GIC_REDIST_SIZE)
     expect("intc::stride_0x20000", struct.unpack("<Q", intc["props"]["redistributor-stride"])[0] == GIC_REDIST_STRIDE)
+    expect("intc::interrupt_controller", intc["props"].get("interrupt-controller") == b"")
+    expect("intc::interrupt_cells_3", struct.unpack("<I", intc["props"]["#interrupt-cells"])[0] == 3)
+    expect("intc::phandle_1", struct.unpack("<I", intc["props"]["AAPL,phandle"])[0] == 1)
 
     timer = find_child(arm_io, "timer")
     assert timer is not None
     expect("timer::freq_19_2mhz", struct.unpack("<I", timer["props"]["clock-frequency"])[0] == TIMEBASE)
+    expect("timer::interrupt_parent_1", struct.unpack("<I", timer["props"]["interrupt-parent"])[0] == 1)
     expect("timer::qcom_intids_17_18_19_16", struct.unpack("<4I", timer["props"]["interrupts"]) == (17, 18, 19, 16))
 
     disp = find_child(arm_io, "disp0")
