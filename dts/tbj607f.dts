@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Minimal standalone reference DTS for Lenovo XiaoXin Pad Plus 2021 (TB-J607F)
+ * SoC: Qualcomm SM7225 (lagoon / mainline sm6350.dtsi), Adreno 619, 6 GB + 128 GB
+ *
+ * Purpose:
+ *   Clean, self-contained device tree for UEFI / UniXNU ADT / bootimg v2 packaging
+ *   and standalone `dtc` validation (no external include headers required).
+ *
+ * Safety invariants (see docs/TBJ607F-HW-SPEC.md):
+ *   - Fuse speed-bin NVMEM cells intentionally omitted (triggers TZ/XPU reset).
+ *   - L3 dynamic interconnect scaling node intentionally omitted (triggers CrashDump).
+ *   - Secure VP9 mode flag never enabled (triggers SoC hard reset).
+ *   - No proprietary blobs, MAC addresses, BD addresses, or serial numbers included.
+ */
+/dts-v1/;
+
+/ {
+	model = "Lenovo XiaoXin Pad Plus 2021 (TB-J607F)";
+	compatible = "lenovo,tb-j607f", "qcom,lagoon", "qcom,sm7225";
+	interrupt-parent = <&intc>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	qcom,msm-id = <0x1b2 0x10000 0x1cb 0x10000>;
+	qcom,board-id = <0x00 0x00>;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		stdout-path = "framebuffer0";
+
+		framebuffer0: framebuffer@a0000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xa0000000 0x0 0x00927c00>;
+			width = <1200>;
+			height = <2000>;
+			stride = <4800>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/* Measured 3 DRAM segments (6,092 MiB total; exclusive upper bound 0x2_00000000).
+	 * Hole: 0x0_bcc00000..0x0_c0000000 (52 MiB) intentionally unmapped. */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x3cc00000>,
+		      <0x0 0xc0000000 0x0 0x40000000>,
+		      <0x1 0x00000000 0x1 0x00000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		pil_video_mem: memory@86a00000 {
+			reg = <0x0 0x86a00000 0x0 0x00500000>;
+			no-map;
+		};
+
+		/* Preserves ABL splash reservation label so display stays lit into UEFI. */
+		splash_region: memory@a0000000 {
+			label = "cont_splash_region";
+			reg = <0x0 0xa0000000 0x0 0x02300000>;
+			no-map;
+		};
+
+		dfps_data_memory: memory@a2300000 {
+			reg = <0x0 0xa2300000 0x0 0x00100000>;
+			no-map;
+		};
+
+		removed_region: memory@c0000000 {
+			reg = <0x0 0xc0000000 0x0 0x03900000>;
+			no-map;
+		};
+
+		/* Actual end = 0xeff81000 (size 0x280000); MSS_MSA vmid = 0xf only. */
+		rmtfs_mem: rmtfs@efd01000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xefd01000 0x0 0x00280000>;
+			no-map;
+			qcom,client-id = <1>;
+			qcom,vmid = <0xf>;
+		};
+
+		pil_gpu_mem: memory@f0d00000 {
+			reg = <0x0 0xf0d00000 0x0 0x00001000>;
+			no-map;
+		};
+
+		ramoops: ramoops@ffc00000 {
+			compatible = "ramoops";
+			reg = <0x0 0xffc00000 0x0 0x00100000>;
+			record-size = <0x1000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+			no-map;
+		};
+	};
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x000>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x100>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x200>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x300>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x400>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55", "qcom,kryo560";
+			reg = <0x0 0x500>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1024>;
+		};
+
+		cpu6: cpu@600 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77", "qcom,kryo560";
+			reg = <0x0 0x600>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1894>;
+		};
+
+		cpu7: cpu@700 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77", "qcom,kryo560";
+			reg = <0x0 0x700>;
+			enable-method = "psci";
+			capacity-dmips-mhz = <1894>;
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	pmu {
+		compatible = "arm,armv8-pmuv3";
+		/* GIC_PPI 5 LEVEL_LOW -> INTID 21 */
+		interrupts = <1 5 8>;
+	};
+
+	/* Qualcomm SM6350/SM7225 uses non-standard PPIs 1/2/3/0 -> INTIDs 17/18/19/16 (LEVEL_LOW). */
+	timer {
+		compatible = "arm,armv8-timer";
+		clock-frequency = <19200000>;
+		interrupts = <1 1 8>,
+			     <1 2 8>,
+			     <1 3 8>,
+			     <1 0 8>;
+	};
+
+	soc@0 {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x0 0x0 0x0 0x0 0x0 0x20000000>;
+
+		/* QUPv3_0 SE2 SPI: Himax HX83102E zero-flash touch (CS1 per vendor live DT; mainline DTS uses reg=0). */
+		spi2: spi@888000 {
+			compatible = "qcom,geni-spi";
+			reg = <0x0 0x00888000 0x0 0x4000>;
+			interrupts = <0 603 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			touch@1 {
+				compatible = "himax,hx83102e-spi";
+				reg = <1>;
+				spi-max-frequency = <10000000>;
+				/* reset = TLMM gpio21 active-low; irq = TLMM gpio22 edge-falling; 180 deg panel rotation. */
+			};
+		};
+
+		/* QUPv3_1 SE7 I2C: SGM37603/SGM37604 12-bit backlight @ 0x36 (regs 0x11/0x19/0x1a). */
+		i2c7: i2c@984000 {
+			compatible = "qcom,geni-i2c";
+			reg = <0x0 0x00984000 0x0 0x4000>;
+			interrupts = <0 354 4>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			sgm-bl@36 {
+				compatible = "sgm,sgm-bl";
+				reg = <0x36>;
+			};
+		};
+
+		uart9: serial@98c000 {
+			compatible = "qcom,geni-debug-uart";
+			reg = <0x0 0x0098c000 0x0 0x4000>;
+			interrupts = <0 356 4>;
+			status = "okay";
+		};
+
+		/* QUPv3_1 SE10 I2C: TI bq27541 fuel gauge @ 0x55. */
+		i2c10: i2c@990000 {
+			compatible = "qcom,geni-i2c";
+			reg = <0x0 0x00990000 0x0 0x4000>;
+			interrupts = <0 357 4>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			fuel-gauge@55 {
+				compatible = "ti,bq27541";
+				reg = <0x55>;
+			};
+		};
+
+		/* UFS 2-lane host (std + ICE) and QMP PHY; 4 KiB logical sectors, LUN0/LUN4/LUN5. */
+		ufs_mem_hc: ufshc@1d84000 {
+			compatible = "qcom,sm6350-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+			reg = <0x0 0x01d84000 0x0 0x3000>,
+			      <0x0 0x01d90000 0x0 0x8000>;
+			reg-names = "std", "ice";
+			interrupts = <0 265 4>;
+			lanes-per-direction = <2>;
+			status = "okay";
+		};
+
+		ufs_mem_phy: phy@1d87000 {
+			compatible = "qcom,sm6350-qmp-ufs-phy";
+			reg = <0x0 0x01d87000 0x0 0x1000>;
+			#phy-cells = <0>;
+			status = "okay";
+		};
+
+		/* Adreno 619 GPU & GMU (disabled for early bring-up; speed-bin NVMEM cell intentionally omitted). */
+		gpu: gpu@3d00000 {
+			compatible = "qcom,adreno-619.0", "qcom,adreno";
+			reg = <0x0 0x03d00000 0x0 0x40000>,
+			      <0x0 0x03d9e000 0x0 0x1000>;
+			reg-names = "kgsl_3d0_reg_memory", "cx_mem";
+			interrupts = <0 300 4>;
+			status = "disabled";
+		};
+
+		gmu: gmu@3d6a000 {
+			compatible = "qcom,adreno-gmu-619.0", "qcom,adreno-gmu";
+			reg = <0x0 0x03d6a000 0x0 0x31000>,
+			      <0x0 0x0b290000 0x0 0x10000>,
+			      <0x0 0x0b490000 0x0 0x10000>;
+			reg-names = "gmu", "gmu_pdc", "gmu_pdc_seq";
+			interrupts = <0 304 4>, <0 305 4>;
+			interrupt-names = "hfi", "gmu";
+			status = "disabled";
+		};
+
+		/* MDSS / DPU display subsystem (panel-himax-hx83102, 1200x2000@60, rotation 180). */
+		mdss: display-subsystem@ae00000 {
+			compatible = "qcom,sm6350-mdss";
+			reg = <0x0 0x0ae00000 0x0 0x1000>;
+			reg-names = "mdss";
+			interrupts = <0 83 4>;
+			status = "okay";
+		};
+
+		/* GICv3: GICD 64 KiB, GICR 1 MiB (8 x 0x20000 = 128 KiB stride); maint PPI 8 -> INTID 24. */
+		intc: interrupt-controller@17a00000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x0 0x17a00000 0x0 0x10000>,
+			      <0x0 0x17a60000 0x0 0x100000>;
+			redistributor-stride = <0x0 0x20000>;
+			interrupts = <1 8 4>;
+		};
+	};
+};

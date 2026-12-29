@@ -1,0 +1,44 @@
+--- a/bsd/kern/kern_nopac.c	2026-12-24 22:55:06.595989882 -0600
++++ b/bsd/kern/kern_nopac.c	2026-12-24 22:55:06.685211615 -0600
+@@ -66,6 +66,19 @@
+ static TUNABLE(bool, nopac_text_enabled, "nopac-text", true);
+ static TUNABLE(bool, nopac_text_verbose, "nopac-text-log", false);
+ 
++/*
++ * libcorecrypto.dylib compares its __text with this HMAC-SHA256 (one zero byte as key) in its self-test: iPad 24A446's value (w27/seal27.py), and the value
++ * of the same section after nopac_rewrite_words(). Another build of iOS does not match, keeps its own value and fails the self-test.
++ */
++#define NOPAC_SEAL_IN_PAGE      0x768
++static const uint8_t nopac_corecrypto_seal[2][32] = {{
++	0x04, 0x75, 0xe2, 0xa8, 0xbf, 0xc1, 0x19, 0x89, 0xfb, 0x0d, 0x8f, 0xe3, 0x23, 0x0a, 0xd5, 0x5b,
++	0xd8, 0xd0, 0x0a, 0xca, 0xeb, 0xf4, 0x27, 0x27, 0x5d, 0x8d, 0x57, 0x41, 0x92, 0xe2, 0xe6, 0x26
++}, {
++	0x10, 0xf2, 0x19, 0xe7, 0xf6, 0xe1, 0x14, 0x4f, 0x3a, 0xfe, 0xe2, 0x6d, 0x11, 0x80, 0xf2, 0x17,
++	0x27, 0xbb, 0xb7, 0xd1, 0xfd, 0x99, 0xd6, 0xfc, 0x52, 0x48, 0x50, 0xa2, 0x35, 0xbc, 0xc3, 0xb6
++}};
++
+ static int
+ nopac_transform(const void *source, void *destination, unsigned long long offset, void *ops)
+ {
+@@ -110,6 +123,11 @@
+ 			words += nopac_rewrite_words((uint32_t *)((uintptr_t)destination + (from - offset)), (to - from) / 4);
+ 		}
+ 	}
++	if (memcmp((uint8_t *)destination + NOPAC_SEAL_IN_PAGE, nopac_corecrypto_seal[0], sizeof(nopac_corecrypto_seal[0])) == 0) {
++		extern void bootlog_stage(const char *);
++		memcpy((uint8_t *)destination + NOPAC_SEAL_IN_PAGE, nopac_corecrypto_seal[1], sizeof(nopac_corecrypto_seal[1]));
++		bootlog_stage("Apollo nopac-sc: libcorecrypto sealed again");
++	}
+ 	OSIncrementAtomic64((SInt64 *)&nopac_text_pages);
+ 	if (words) {
+ 		OSAddAtomic64((SInt64)words, (SInt64 *)&nopac_text_words);
+@@ -548,7 +566,8 @@
+ 			char tmp[256];
+ 			memcpy(tmp, name, nlen);
+ 			tmp[nlen] = '\0';
+-			if (strnstr(tmp, "libcorecrypto", nlen) != NULL) {
++			/* its _noasm and _trace builds: their self-test covers more than __text */
++			if (strnstr(tmp, "libcorecrypto_", nlen) != NULL) {
+ 				skip = true;
+ 			}
+ 		}

@@ -1,0 +1,53 @@
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -182,7 +182,7 @@
+ #define FP_MAX_NUM_TO_EVALUATE (50)
+ 
+ /* Timeout for all processors responding to debug crosscall */
+-MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
++MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 24000000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
+ 
+ /* Forward functions definitions */
+ void panic_display_times(void);
+@@ -1243,6 +1243,16 @@
+ 		sync_pending = os_atomic_load(&debugger_sync, acquire) - os_atomic_load(&panic_stop_count, acquire);
+ 		if (sync_pending == 0) {
+ 			return KERN_SUCCESS;
++		} else if (is_stackshot) {
++			extern void bootlog_stage(const char *);
++			char line[128];
++			snprintf(line, sizeof(line),
++			    "Apollo stackshot: Debugger synch pending on cpu %d; aborting", timeout_cpu);
++			bootlog_stage(line);
++			os_atomic_store(&mp_kdp_trap, 0, release);
++			os_atomic_store(&debugger_sync, 0, relaxed);
++			cpu_data_ptr->debugger_active--;
++			return KERN_FAILURE;
+ 		} else if (!proceed_on_sync_failure) {
+ 			panic("%s>Debugger synch pending on cpu %d\n",
+ 			    __FUNCTION__, timeout_cpu);
+@@ -1343,7 +1353,11 @@
+ 	os_atomic_clear_exclusive();
+ 
+ 	// checking debug_ack_timeout != 0 is a workaround for rdar://124242354
+-	if (current_mabs_time >= max_mabs_time && os_atomic_load(&debug_ack_timeout, relaxed) != 0) {
++	if (current_mabs_time >= max_mabs_time && os_atomic_load(&debug_ack_timeout, relaxed) != 0 &&
++	    trap_is_stackshot) {
++		extern void bootlog_stage(const char *);
++		bootlog_stage("Apollo stackshot: resume sync timed out; continuing");
++	} else if (current_mabs_time >= max_mabs_time && os_atomic_load(&debug_ack_timeout, relaxed) != 0) {
+ 		panic("Resuming from debugger synchronization failed: waited %llu nanoseconds\n", os_atomic_load(&debug_ack_timeout, relaxed));
+ 	}
+ }
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -137,7 +137,8 @@
+     DEFAULT_INTERRUPT_MASKED_TIMEOUT, MACHINE_TIMEOUT_UNIT_TIMEBASE,
+     NULL);
+ #if __arm64__
+-#define SSHOT_INTERRUPT_MASKED_TIMEOUT 0xf9999 /* 64-bit: 42.599ms */
++/* Apollo: above debug_ack_timeout (1.25 s), or a stackshot that gives up on a CPU panics here instead of returning. */
++#define SSHOT_INTERRUPT_MASKED_TIMEOUT 96000000 /* 5 s at 19.2 MHz */
+ #endif
+ MACHINE_TIMEOUT_DEV_WRITEABLE(stackshot_interrupt_masked_timeout, "sshot-interrupt-masked",
+     SSHOT_INTERRUPT_MASKED_TIMEOUT, MACHINE_TIMEOUT_UNIT_TIMEBASE,

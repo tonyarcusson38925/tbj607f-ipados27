@@ -1,0 +1,153 @@
+--- a/bsd/kern/kern_nopac.c	2026-12-24 22:38:32.666275323 -0600
++++ b/bsd/kern/kern_nopac.c	2026-12-24 22:38:32.708546350 -0600
+@@ -51,7 +51,7 @@
+ 	uint64_t size;
+ 	int64_t  modified;
+ 	off_t    slice;
+-	uint32_t count;
++	uint32_t count;                 /* 0: a stub block of the shared cache */
+ 	struct nopac_range *ranges;     /* sorted, disjoint */
+ };
+ 
+@@ -75,6 +75,23 @@
+ 	size_t words = 0;
+ 
+ 	memcpy(destination, source, NOPAC_CHUNK);
++	if (text->count == 0) {
++		/*
++		 * A block without images holds the jumps between libraries. Those to malloc, memmove, libdispatch and the like are
++		 * LDR X16, [X17]; BRAA X16, X17, and no other word there has a PAC form (24A446: 10013 in 44 blocks, all of them this).
++		 */
++		uint32_t *word = destination;
++
++		for (uint32_t i = 0; i < NOPAC_CHUNK / 4; i++) {
++			if (word[i] == 0xD71F0A11u) {
++				word[i] = 0xD61F0200u;  /* BR X16 */
++				words++;
++			}
++		}
++		OSIncrementAtomic64((SInt64 *)&nopac_text_pages);
++		OSAddAtomic64((SInt64)words, (SInt64 *)&nopac_text_words);
++		return 0;
++	}
+ 	/* first range that ends after the chunk starts */
+ 	while (low < high) {
+ 		uint32_t middle = low + (high - low) / 2;
+@@ -711,7 +728,7 @@
+ 	uint32_t sc_addr_count = 0, sc_img_off = 0;
+ 	int sc_hdr_file = -1;
+ 	uint32_t total_imgs = 0, total_prot = 0, total_ranges = 0, total_fail = 0;
+-	uint32_t total_rerr = 0, total_bad = 0, total_exec = 0, total_skip = 0;
++	uint32_t total_rerr = 0, total_bad = 0, total_exec = 0, total_skip = 0, total_stubs = 0;
+ 	uint32_t diag_maps = 0;
+ 	char line[160];
+ 
+@@ -779,6 +796,10 @@
+ 			}
+ 			total_rerr += rerr;
+ 			total_bad += bad;
++			if (text == NULL && in_cnt == 0) {
++				text = kalloc_type(struct nopac_text, Z_WAITOK | Z_ZERO);
++				total_stubs += text != NULL;
++			}
+ 			if (text != NULL) {
+ 				start = (vm_map_offset_t)(mm->sms_address - sr_base);
+ 				end = start + (vm_map_offset_t)mm->sms_size;
+@@ -808,8 +829,8 @@
+ 		}
+ 	}
+ 	snprintf(line, sizeof(line),
+-	    "Apollo nopac-sc: images=%u protected=%u ranges=%u fail=%u rerr=%u bad=%u exec=%u skip=%u",
+-	    total_imgs, total_prot, total_ranges, total_fail, total_rerr, total_bad, total_exec, total_skip);
++	    "Apollo nopac-sc: images=%u protected=%u ranges=%u fail=%u rerr=%u bad=%u exec=%u skip=%u stubs=%u",
++	    total_imgs, total_prot, total_ranges, total_fail, total_rerr, total_bad, total_exec, total_skip, total_stubs);
+ 	bootlog_stage(line);
+ 	kfree_data(sc_addrs, sc_addr_count * sizeof(uint64_t));
+ }
+--- a/osfmk/arm64/nopac_emulate.c	2026-12-24 22:38:32.668980213 -0600
++++ b/osfmk/arm64/nopac_emulate.c	2026-12-24 22:38:52.801567101 -0600
+@@ -224,6 +224,7 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <kern/thread.h>
++#include <mach/mach_time.h>
+ #include <libkern/OSAtomic.h>
+ #include <vm/vm_map_xnu.h>      /* copyin() */
+ 
+@@ -245,6 +246,54 @@
+ 	return 0;
+ }
+ 
++/* apollo: which instructions still trap, one in 16 counted; package/gpu/A650Service.cpp logs the leaders. Races lose a count. */
++#define NOPAC_HOT       1024
++struct nopac_hot { uint64_t pc; uint32_t count; uint32_t word; };
++struct nopac_hot nopac_hot[NOPAC_HOT];
++
++static void
++nopac_note(uint64_t pc, uint32_t word)
++{
++	struct nopac_hot *entry = &nopac_hot[(pc >> 2 ^ pc >> 14) % NOPAC_HOT];
++
++	if (mach_absolute_time() & 15) {
++		return;
++	}
++	if (entry->pc == pc) {
++		entry->count++;
++	} else if (entry->count > 1) {
++		entry->count--;
++	} else {
++		*entry = (struct nopac_hot){ .pc = pc, .count = 1, .word = word };
++	}
++}
++
++/* apollo: the forms that only move the pc (and lr), without copying the whole register state twice. */
++static bool
++nopac_emulate_branch(arm_saved_state_t *state, uint32_t word)
++{
++	uint64_t pc = get_saved_state_pc(state), target;
++	unsigned n = field(word, 5, 5);
++
++	if (is_pac_data_processing(word)) {
++		set_saved_state_pc(state, pc + 4);
++		return true;
++	}
++	if ((word & 0xFFFFFBFFu) == 0xD65F0BFFu) {              /* RETAA, RETAB */
++		set_saved_state_pc(state, get_saved_state_lr(state));
++		return true;
++	}
++	if (((word & 0xFFDFF800u) != 0xD71F0800u && (word & 0xFFDFF81Fu) != 0xD61F081Fu) || n == 31) {
++		return false;
++	}
++	target = n == 29 ? get_saved_state_fp(state) : n == 30 ? get_saved_state_lr(state) : get_saved_state_reg(state, n);
++	if (word & 0x00200000u) {                               /* BLRA*: link */
++		set_saved_state_lr(state, pc + 4);
++	}
++	set_saved_state_pc(state, target);
++	return true;
++}
++
+ bool
+ nopac_emulate_trap(arm_saved_state_t *state, uint32_t instruction)
+ {
+@@ -254,6 +303,10 @@
+ 	if (!is_saved_state64(state)) {
+ 		return false;
+ 	}
++	nopac_note(get_saved_state_pc(state), instruction);
++	if (nopac_emulate_branch(state, instruction)) {
++		return true;
++	}
+ 	kernel = PSR64_IS_KERNEL(get_saved_state_cpsr(state));
+ 	for (unsigned i = 0; i < 29; i++) {
+ 		context.x[i] = get_saved_state_reg(state, i);
+--- a/osfmk/arm/arm_init.c	2026-12-24 22:38:32.671697543 -0600
++++ b/osfmk/arm/arm_init.c	2026-12-24 22:38:52.801483662 -0600
+@@ -134,7 +134,7 @@
+ TUNABLE_DT_WRITEABLE(sched_hygiene_mode_t, interrupt_masked_debug_mode,
+     "machine-timeouts", "interrupt-masked-debug-mode",
+     "interrupt-masked-debug-mode",
+-    SCHED_HYGIENE_MODE_PANIC,
++    SCHED_HYGIENE_MODE_OFF,     /* apollo: a 1.7 ms stretch under memory pressure ended dec24-mem1b with a panic */
+     TUNABLE_DT_CHECK_CHOSEN);
+ 
+ MACHINE_TIMEOUT_DEV_WRITEABLE(interrupt_masked_timeout, "interrupt-masked",

@@ -1,0 +1,455 @@
+--- a/bsd/kern/kern_nopac.c
++++ b/bsd/kern/kern_nopac.c
+@@ -24,6 +24,8 @@
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
+ #include <vm/vm_map_xnu.h>
++#include <mach/shared_region.h>
++#include <vm/vm_shared_region.h>
+ #include <vm/vm_protos.h>
+ 
+ #if NATIVE_PAC_STRIPPED && CONFIG_CODE_DECRYPTION
+@@ -403,12 +405,428 @@
+ 	}
+ }
+ 
++/*
++ * Shared-cache executable text rewriting (dyld_shared_cache_arm64e.*).
++ *
++ * Shared-cache __TEXT mappings are installed directly from the subcache vnodes
++ * by vm_shared_region_map_file_setup() rather than through mach_loader or mmap,
++ * so without this hook every PAC/AUT/BRAA/BLRAA/RETAB instruction in the shared
++ * cache (including libobjcMsgSend.dylib objc_msgSend) traps into nopac_emulate.
++ */
++#define NOPAC_SC_MAGIC_LEN      15
++#define NOPAC_SC_IMG_MAX        16384u
++#define NOPAC_SC_HEADER_SIZE    0x1d0u
++#define NOPAC_SC_ENTRY_SIZE     32u
++
++static TUNABLE(bool, nopac_sc_enabled, "nopac-sc", true);
++
++extern void bootlog_stage(const char *);
++
++static int
++nopac_sc_read(struct vnode *vp, off_t offset, void *buffer, size_t length)
++{
++	int resid = 0;
++	int error = vn_rdwr(UIO_READ, vp, buffer, (int)length, offset, UIO_SYSSPACE, 0,
++	    kauth_cred_get(), &resid, current_proc());
++
++	return error ? error : (resid ? EIO : 0);
++}
++
++static void
++nopac_sc_shell_sort(struct nopac_range *ranges, uint32_t count)
++{
++	for (uint32_t gap = count / 2; gap > 0; gap /= 2) {
++		for (uint32_t i = gap; i < count; i++) {
++			struct nopac_range temp = ranges[i];
++			uint32_t j = i;
++
++			while (j >= gap && ranges[j - gap].start > temp.start) {
++				ranges[j] = ranges[j - gap];
++				j -= gap;
++			}
++			ranges[j] = temp;
++		}
++	}
++}
++
++static bool
++nopac_sc_load_images(struct vnode *vp, uint64_t file_size,
++    uint64_t **out_addrs, uint32_t *out_count, uint32_t *out_off)
++{
++	uint8_t *hdr = NULL;
++	uint8_t *tbl = NULL;
++	uint32_t img_off = 0, img_cnt = 0;
++	uint64_t tbl_bytes = 0;
++	uint64_t *addrs = NULL;
++	bool ok = false;
++
++	if (vp == NULL || file_size < NOPAC_SC_HEADER_SIZE) {
++		return false;
++	}
++	hdr = kalloc_data(NOPAC_SC_HEADER_SIZE, Z_WAITOK);
++	if (hdr == NULL || nopac_sc_read(vp, 0, hdr, NOPAC_SC_HEADER_SIZE) != 0) {
++		goto out;
++	}
++	if (memcmp(hdr, "dyld_v1  arm64e", NOPAC_SC_MAGIC_LEN) != 0) {
++		goto out;
++	}
++	memcpy(&img_off, hdr + 0x18, sizeof(img_off));
++	memcpy(&img_cnt, hdr + 0x1c, sizeof(img_cnt));
++	if (img_cnt == 0) {
++		memcpy(&img_off, hdr + 0x1c0, sizeof(img_off));
++		memcpy(&img_cnt, hdr + 0x1c4, sizeof(img_cnt));
++	}
++	if (img_cnt == 0 || img_cnt > NOPAC_SC_IMG_MAX) {
++		goto out;
++	}
++	tbl_bytes = (uint64_t)img_cnt * NOPAC_SC_ENTRY_SIZE;
++	if (img_off > file_size || tbl_bytes > file_size - img_off) {
++		goto out;
++	}
++	tbl = kalloc_data((vm_size_t)tbl_bytes, Z_WAITOK);
++	addrs = kalloc_data(img_cnt * sizeof(uint64_t), Z_WAITOK);
++	if (tbl == NULL || addrs == NULL || nopac_sc_read(vp, (off_t)img_off, tbl, (size_t)tbl_bytes) != 0) {
++		goto out;
++	}
++	uint32_t str_min = UINT32_MAX, str_max = 0;
++	for (uint32_t i = 0; i < img_cnt; i++) {
++		uint32_t poff = 0;
++		memcpy(&poff, tbl + (size_t)i * NOPAC_SC_ENTRY_SIZE + 0x18, sizeof(poff));
++		if (poff < file_size) {
++			if (poff < str_min) {
++				str_min = poff;
++			}
++			if (poff > str_max) {
++				str_max = poff;
++			}
++		}
++	}
++	uint8_t *strtab = NULL;
++	size_t strtab_len = 0;
++	if (str_min < file_size && str_max >= str_min) {
++		size_t want = (size_t)(str_max - str_min) + 256u;
++		if (want > (size_t)(file_size - str_min)) {
++			want = (size_t)(file_size - str_min);
++		}
++		if (want <= 4u * 1024u * 1024u) {
++			strtab = kalloc_data(want, Z_WAITOK);
++			if (strtab != NULL && nopac_sc_read(vp, (off_t)str_min, strtab, want) == 0) {
++				strtab_len = want;
++			} else if (strtab != NULL) {
++				kfree_data(strtab, want);
++				strtab = NULL;
++			}
++		}
++	}
++	uint32_t fips_skip = 0;
++	for (uint32_t i = 0; i < img_cnt; i++) {
++		uint32_t poff = 0;
++		bool skip = false;
++		memcpy(&addrs[i], tbl + (size_t)i * NOPAC_SC_ENTRY_SIZE, sizeof(uint64_t));
++		memcpy(&poff, tbl + (size_t)i * NOPAC_SC_ENTRY_SIZE + 0x18, sizeof(poff));
++		if (strtab != NULL && poff >= str_min && (size_t)(poff - str_min) < strtab_len) {
++			const char *name = (const char *)(strtab + (poff - str_min));
++			size_t avail = strtab_len - (size_t)(poff - str_min);
++			size_t nlen = strnlen(name, avail < 255 ? avail : 255);
++			char tmp[256];
++			memcpy(tmp, name, nlen);
++			tmp[nlen] = '\0';
++			if (strnstr(tmp, "libcorecrypto", nlen) != NULL) {
++				skip = true;
++			}
++		}
++		if (skip) {
++			addrs[i] = 0;
++			fips_skip++;
++		}
++	}
++	if (strtab != NULL) {
++		kfree_data(strtab, strtab_len);
++	}
++	{
++		char hline[96];
++		snprintf(hline, sizeof(hline), "Apollo nopac-sc fips-skip=%u strtab=%zu", fips_skip, strtab_len);
++		bootlog_stage(hline);
++	}
++	*out_addrs = addrs;
++	*out_count = img_cnt;
++	*out_off = img_off;
++	addrs = NULL;
++	ok = true;
++out:
++	if (addrs != NULL) {
++		kfree_data(addrs, img_cnt * sizeof(uint64_t));
++	}
++	if (tbl != NULL) {
++		kfree_data(tbl, (vm_size_t)tbl_bytes);
++	}
++	if (hdr != NULL) {
++		kfree_data(hdr, NOPAC_SC_HEADER_SIZE);
++	}
++	return ok;
++}
++
++static struct nopac_text *
++nopac_sc_build_ranges(struct vnode *vp, uint64_t file_size,
++    const uint64_t *sc_addrs, uint32_t sc_addr_count,
++    uint64_t base_va, uint64_t sms_size, uint64_t sms_foff,
++    uint32_t *out_imgs, uint32_t *out_in, uint32_t *out_rerr, uint32_t *out_bad)
++{
++	uint64_t base_end = base_va + sms_size;
++	struct nopac_range *ranges = NULL;
++	struct nopac_text *text = NULL;
++	uint32_t count = 0, cap = 0, imgs = 0, in_cnt = 0, rerr = 0, bad = 0;
++
++	if (base_end <= base_va || sc_addrs == NULL || sc_addr_count == 0) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < sc_addr_count; i++) {
++		uint64_t addr = sc_addrs[i];
++		uint64_t img_off;
++		struct mach_header_64 header;
++		uint8_t *commands = NULL;
++		uint32_t at = 0;
++
++		if (addr < base_va || addr >= base_end) {
++			continue;
++		}
++		in_cnt++;
++		img_off = sms_foff + (addr - base_va);
++		if (img_off > file_size || sizeof(header) > file_size - img_off) {
++			bad++;
++			continue;
++		}
++		if (nopac_sc_read(vp, (off_t)img_off, &header, sizeof(header)) != 0) {
++			rerr++;
++			continue;
++		}
++		if (header.magic != MH_MAGIC_64 || header.cputype != CPU_TYPE_ARM64 ||
++		    (header.cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E ||
++		    header.sizeofcmds < sizeof(struct load_command) ||
++		    header.sizeofcmds > NOPAC_COMMANDS_MAX ||
++		    header.sizeofcmds > file_size - (img_off + sizeof(header))) {
++			bad++;
++			continue;
++		}
++		commands = kalloc_data(header.sizeofcmds, Z_WAITOK);
++		if (commands == NULL) {
++			bad++;
++			continue;
++		}
++		if (nopac_sc_read(vp, (off_t)(img_off + sizeof(header)), commands, header.sizeofcmds) == 0) {
++			imgs++;
++			for (uint32_t c = 0; c < header.ncmds; c++) {
++				const struct load_command *command = (const struct load_command *)(commands + at);
++
++				if (at + sizeof(*command) > header.sizeofcmds || command->cmdsize < sizeof(*command) ||
++				    command->cmdsize > header.sizeofcmds - at) {
++					break;
++				}
++				if (command->cmd == LC_SEGMENT_64 && command->cmdsize >= sizeof(struct segment_command_64)) {
++					const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
++					const struct section_64 *section = (const struct section_64 *)(segment + 1);
++
++					if (segment->nsects > (command->cmdsize - sizeof(*segment)) / sizeof(*section)) {
++						break;
++					}
++					for (uint32_t s = 0; s < segment->nsects; s++, section++) {
++						uint32_t type = section->flags & SECTION_TYPE;
++						uint64_t sstart = section->addr;
++						uint64_t send = sstart + section->size;
++
++						if (!(section->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) ||
++						    section->size == 0 || type == S_ZEROFILL || send <= sstart) {
++							continue;
++						}
++						if (send <= base_va || sstart >= base_end) {
++							continue;
++						}
++						if (sstart < base_va) {
++							sstart = base_va;
++						}
++						if (send > base_end) {
++							send = base_end;
++						}
++						if (count == cap) {
++							uint32_t ncap = cap ? cap * 2u : 256u;
++							struct nopac_range *nr = kalloc_data(ncap * sizeof(*nr), Z_WAITOK);
++							if (nr == NULL) {
++								continue;
++							}
++							if (ranges != NULL) {
++								memcpy(nr, ranges, count * sizeof(*nr));
++								kfree_data(ranges, cap * sizeof(*nr));
++							}
++							ranges = nr;
++							cap = ncap;
++						}
++						ranges[count].start = sms_foff + (sstart - base_va);
++						ranges[count].end = sms_foff + (send - base_va);
++						count++;
++					}
++				}
++				at += command->cmdsize;
++			}
++		} else {
++			rerr++;
++		}
++		kfree_data(commands, header.sizeofcmds);
++	}
++	*out_imgs = imgs;
++	*out_in = in_cnt;
++	*out_rerr = rerr;
++	*out_bad = bad;
++	if (count == 0) {
++		if (ranges != NULL) {
++			kfree_data(ranges, cap * sizeof(*ranges));
++		}
++		return NULL;
++	}
++	nopac_sc_shell_sort(ranges, count);
++	uint32_t out_n = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		if (out_n > 0 && ranges[i].start <= ranges[out_n - 1].end) {
++			if (ranges[i].end > ranges[out_n - 1].end) {
++				ranges[out_n - 1].end = ranges[i].end;
++			}
++		} else {
++			ranges[out_n++] = ranges[i];
++		}
++	}
++	text = kalloc_type(struct nopac_text, Z_WAITOK | Z_ZERO);
++	if (text == NULL) {
++		kfree_data(ranges, cap * sizeof(*ranges));
++		return NULL;
++	}
++	text->count = out_n;
++	text->ranges = ranges;
++	return text;
++}
++
++void
++nopac_protect_shared_region(vm_map_t sr_map, mach_vm_offset_t sr_base, uint32_t sr_slide,
++    int sr_file_mappings_count, struct _sr_file_mappings *sr_file_mappings)
++{
++	uint64_t *sc_addrs = NULL;
++	uint32_t sc_addr_count = 0, sc_img_off = 0;
++	int sc_hdr_file = -1;
++	uint32_t total_imgs = 0, total_prot = 0, total_ranges = 0, total_fail = 0;
++	uint32_t total_rerr = 0, total_bad = 0, total_exec = 0, total_skip = 0;
++	uint32_t diag_maps = 0;
++	char line[160];
++
++	if (!nopac_text_enabled || !nopac_sc_enabled || sr_map == NULL ||
++	    sr_file_mappings == NULL || sr_file_mappings_count <= 0) {
++		return;
++	}
++	for (int f = 0; f < sr_file_mappings_count && sc_addrs == NULL; f++) {
++		if (sr_file_mappings[f].vp != NULL &&
++		    nopac_sc_load_images(sr_file_mappings[f].vp, sr_file_mappings[f].file_size,
++		    &sc_addrs, &sc_addr_count, &sc_img_off)) {
++			sc_hdr_file = f;
++		}
++	}
++	if (sc_addrs == NULL) {
++		snprintf(line, sizeof(line), "Apollo nopac-sc: no image table in %d files (sr_slide=0x%x)",
++		    sr_file_mappings_count, sr_slide);
++		bootlog_stage(line);
++		return;
++	}
++	snprintf(line, sizeof(line),
++	    "Apollo nopac-sc hdr: files=%d f=%d imgs=%u off=0x%x sr_base=0x%llx sr_slide=0x%x",
++	    sr_file_mappings_count, sc_hdr_file, sc_addr_count, sc_img_off,
++	    (uint64_t)sr_base, sr_slide);
++	bootlog_stage(line);
++	for (int f = 0; f < sr_file_mappings_count; f++) {
++		struct _sr_file_mappings *srfmp = &sr_file_mappings[f];
++
++		if (srfmp->vp == NULL || srfmp->mappings == NULL) {
++			continue;
++		}
++		for (uint32_t m = 0; m < srfmp->mappings_count; m++) {
++			const struct shared_file_mapping_slide_np *mm = &srfmp->mappings[m];
++			struct nopac_text *text = NULL;
++			struct pager_crypt_info crypt_info;
++			vm_map_offset_t start, end;
++			uint64_t slide = sr_slide ? sr_slide : srfmp->slide;
++			uint64_t base_va = (slide != 0 && mm->sms_address >= slide) ?
++			    (mm->sms_address - slide) : mm->sms_address;
++			uint32_t imgs = 0, in_cnt = 0, rerr = 0, bad = 0;
++			kern_return_t kr = KERN_SUCCESS;
++
++			if (!(mm->sms_init_prot & VM_PROT_EXECUTE) || (mm->sms_init_prot & VM_PROT_ZF) ||
++			    mm->sms_size == 0 || mm->sms_address < sr_base) {
++				total_skip++;
++				continue;
++			}
++			total_exec++;
++			text = nopac_sc_build_ranges(srfmp->vp, srfmp->file_size,
++			    sc_addrs, sc_addr_count, base_va, mm->sms_size, mm->sms_file_offset,
++			    &imgs, &in_cnt, &rerr, &bad);
++			if (text == NULL && base_va != mm->sms_address) {
++				uint32_t imgs2 = 0, in2 = 0, rerr2 = 0, bad2 = 0;
++				struct nopac_text *text2 = nopac_sc_build_ranges(srfmp->vp, srfmp->file_size,
++				    sc_addrs, sc_addr_count, mm->sms_address, mm->sms_size, mm->sms_file_offset,
++				    &imgs2, &in2, &rerr2, &bad2);
++				if (text2 != NULL) {
++					text = text2;
++					base_va = mm->sms_address;
++					imgs = imgs2;
++					in_cnt = in2;
++					rerr = rerr2;
++					bad = bad2;
++				}
++			}
++			total_rerr += rerr;
++			total_bad += bad;
++			if (text != NULL) {
++				start = (vm_map_offset_t)(mm->sms_address - sr_base);
++				end = start + (vm_map_offset_t)mm->sms_size;
++				crypt_info.page_decrypt = nopac_transform;
++				crypt_info.crypt_end = nopac_transform_end;
++				crypt_info.crypt_ops = text;
++				crypt_info.crypt_refcnt = 0;
++				kr = vm_map_apple_protected(sr_map, start, end,
++				    (vm_object_offset_t)-1, &crypt_info, CRYPTID_APP_ENCRYPTION);
++				if (kr == KERN_SUCCESS) {
++					total_prot++;
++					total_imgs += imgs;
++					total_ranges += text->count;
++				} else {
++					total_fail++;
++				}
++			}
++			if (diag_maps < 6 || kr != KERN_SUCCESS) {
++				snprintf(line, sizeof(line),
++				    "Apollo nopac-sc[%d.%u]: a=%llx s=%llx fo=%llx sl=%x b=%llx in=%u im=%u r=%u e=%u/%u kr=%d",
++				    f, m, (uint64_t)mm->sms_address, (uint64_t)mm->sms_size,
++				    (uint64_t)mm->sms_file_offset, srfmp->slide, base_va,
++				    in_cnt, imgs, text ? text->count : 0, rerr, bad, kr);
++				bootlog_stage(line);
++				diag_maps++;
++			}
++		}
++	}
++	snprintf(line, sizeof(line),
++	    "Apollo nopac-sc: images=%u protected=%u ranges=%u fail=%u rerr=%u bad=%u exec=%u skip=%u",
++	    total_imgs, total_prot, total_ranges, total_fail, total_rerr, total_bad, total_exec, total_skip);
++	bootlog_stage(line);
++	kfree_data(sc_addrs, sc_addr_count * sizeof(uint64_t));
++}
++
+ #else /* !(NATIVE_PAC_STRIPPED && CONFIG_CODE_DECRYPTION) */
+ 
+ void
+ nopac_protect_text(__unused vm_map_t map, __unused vm_map_offset_t start, __unused vm_map_offset_t end,
+     __unused struct vnode *vp, __unused off_t slice, __unused off_t file_start)
+ {
+ }
++
++void
++nopac_protect_shared_region(__unused vm_map_t sr_map, __unused mach_vm_offset_t sr_base,
++    __unused uint32_t sr_slide, __unused int sr_file_mappings_count,
++    __unused struct _sr_file_mappings *sr_file_mappings)
++{
++}
+ 
+ #endif /* NATIVE_PAC_STRIPPED && CONFIG_CODE_DECRYPTION */
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2014,6 +2014,12 @@
+ 		goto done;
+ 	}
+ 	assert(vmsr_num_slides == mappings_to_slide_cnt);
++#if NATIVE_PAC_STRIPPED && CONFIG_CODE_DECRYPTION
++	extern void nopac_protect_shared_region(vm_map_t sr_map, mach_vm_offset_t sr_base,
++	    uint32_t sr_slide, int sr_file_mappings_count, struct _sr_file_mappings *sr_file_mappings);
++	nopac_protect_shared_region(sr_map, shared_region->sr_base_address,
++	    shared_region->sr_slide, sr_file_mappings_count, sr_file_mappings);
++#endif
+ 
+ 	assert(shared_region->sr_config_map != NULL);
+ 	switch_ctx = vm_map_switch_to(shared_region->sr_config_map);

@@ -1,0 +1,176 @@
+# TB-J607F (SM7225 / lagoon) physical memory map & invariants (Stage 0)
+# Source: /home/zhuhongxu/项目/tbj607f-fedora/tbj607f-mainline/kernel/dts/sm7225-lenovo-tb-j607f.dts
+#         /home/zhuhongxu/项目/tbj607f-fedora/tbj607f-mainline/tools/bootimg_lib.py
+#         /home/zhuhongxu/项目/tbj607f-fedora/tbj607f-fedora-draft/docs/troubleshooting.md
+
+schema_version = 1
+board = "tbj607f"
+soc = "SM7225"
+
+[bounds]
+dram_min = 0x0_8000_0000
+dram_max_exclusive = 0x2_0000_0000
+physical_span_bytes = 0x1_8000_0000
+usable_total_bytes = 0x1_7cc0_0000
+# Regression sentinel from lvyufeng/UniXNU-gauguin: AllocatePages returned 0x35C989000 (> 0x200000000).
+gauguin_bad_alloc_addr = 0x3_5c98_9000
+
+# Measured 3 DRAM segments (6 GB SKU), sm7225-lenovo-tb-j607f.dts lines 61-67
+[[dram_segments]]
+name = "dram0"
+base = 0x0_8000_0000
+size = 0x0_3cc0_0000
+end = 0x0_bcc0_0000
+
+[[dram_segments]]
+name = "dram1"
+base = 0x0_c000_0000
+size = 0x0_4000_0000
+end = 0x1_0000_0000
+
+[[dram_segments]]
+name = "dram2"
+base = 0x1_0000_0000
+size = 0x1_0000_0000
+end = 0x2_0000_0000
+
+# Gap between dram0 and dram1 — kernel/UEFI allocators must never map or allocate here.
+[[holes]]
+name = "dram_hole_0"
+base = 0x0_bcc0_0000
+size = 0x0_0340_0000
+end = 0x0_c000_0000
+reason = "Unmapped gap between DRAM segments 0 and 1 (sm7225-lenovo-tb-j607f.dts)"
+
+[display]
+name = "cont_splash"
+base = 0x0_a000_0000
+# Full ABL cont_splash_memory reservation: 35 MiB (PP:723-726, matches gauguin splash_region).
+reserved_size = 0x0_0230_0000
+# Exact active simple-framebuffer scanout: 1200 * 2000 * 4 = 9,600,000 bytes (0x927c00).
+framebuffer_size = 0x0_0092_7c00
+width = 1200
+height = 2000
+stride = 4800
+format = "a8r8g8b8"
+rotation = 180
+panel_compatible = "lenovo,tb-j607f-panel"
+
+[[reserved]]
+name = "cont_splash"
+base = 0x0_a000_0000
+size = 0x0_0230_0000
+end = 0x0_a230_0000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:723-726, DTS:50-57)"
+
+[[reserved]]
+name = "dfps_data_memory"
+base = 0x0_a230_0000
+size = 0x0_0010_0000
+end = 0x0_a240_0000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:728-731)"
+
+[[reserved]]
+name = "removed_region"
+base = 0x0_c000_0000
+size = 0x0_0390_0000
+end = 0x0_c390_0000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:733-736)"
+
+[[reserved]]
+name = "pil_video_mem"
+base = 0x0_86a0_0000
+size = 0x0_0050_0000
+end = 0x0_86f0_0000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:688-691, DTS:1282)"
+
+[[reserved]]
+name = "rmtfs_mem"
+base = 0x0_efd0_1000
+size = 0x0_0028_0000
+end = 0x0_eff8_1000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (DTS:700-717; actual end 0xeff81000, not comment typo 0xf0001000)"
+
+[[reserved]]
+name = "pil_gpu_mem"
+base = 0x0_f0d0_0000
+size = 0x0_0000_1000
+end = 0x0_f0d0_1000
+no_map = true
+preserve = true
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:738-741, a615_zap)"
+
+[[reserved]]
+name = "ramoops"
+base = 0x0_ffc0_0000
+size = 0x0_0010_0000
+end = 0x0_ffd0_0000
+no_map = true
+preserve = false
+status = "measured"
+source = "docs/TBJ607F-HW-SPEC.md (PP:753-761; ecc-size deleted)"
+
+[gic_timer]
+gicd_base = 0x0_17a0_0000
+gicd_size = 0x0_0001_0000
+gicr_base = 0x0_17a6_0000
+gicr_size = 0x0_0010_0000
+gicr_stride = 0x0_0002_0000
+maint_intid = 24
+# Qualcomm SM6350/SM7225 uses non-standard timer PPIs (1/2/3/0 -> INTIDs 17/18/19/16, LEVEL_LOW).
+timer_hz = 19200000
+timer_intid_sec_phys = 17
+timer_intid_ns_phys = 18
+timer_intid_virt = 19
+timer_intid_hyp = 16
+pmu_intid = 21
+
+[peripherals]
+# Verified board-level peripheral buses from docs/TBJ607F-HW-SPEC.md & sm7225-lenovo-tb-j607f.dts
+ufshc_base = 0x0_01d8_4000
+ufs_ice_base = 0x0_01d9_0000
+ufs_phy_base = 0x0_01d8_7000
+touch_spi_base = 0x0_0088_8000
+touch_spi_cs = 1
+touch_spi_note = "Himax HX83102E zero-flash SPI (GIC_SPI 603, 10 MHz, reset=gpio21 active-low, irq=gpio22 edge-falling); vendor live DT is CS1 (himax_ts@1), mainline DTS uses reg=<0>."
+backlight_i2c_base = 0x0_0098_4000
+backlight_i2c_addr = 0x36
+backlight_bits = 12
+fuel_gauge_i2c_base = 0x0_0099_0000
+fuel_gauge_i2c_addr = 0x55
+gpu_base = 0x0_03d0_0000
+gmu_base = 0x0_03d6_a000
+gpucc_base = 0x0_03d9_0000
+venus_base = 0x0_0aa0_0000
+
+[boot_header_v2]
+header_version = 2
+page_size = 4096
+header_size = 1660
+recovery_dtbo_size_offset = 1632
+dtb_size_offset = 1648
+dtb_addr_offset = 1652
+# ZUI 12.6 (HARDWARE.md): 0x1f00000 (6 FDTs, 2,017,086 B).
+dtb_addr = 0x1f00000
+# ZUI 14 live backup (backup/tbj_bk/boot_a.img): +0x10000000 offset (13 FDTs, 2,207,219 B).
+dtb_addr_zui14 = 0x11f00000
+
+[safety]
+forbidden_tokens = ["qfprom0", "icc_osm_l3", "vp9_sec_mode=1"]
+protected_partitions = ["dtbo_a", "persist", "modemst1", "modemst2", "fsg", "fsc"]

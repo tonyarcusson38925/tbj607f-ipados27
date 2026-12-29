@@ -1,0 +1,495 @@
+--- a/osfmk/arm64/nopac_emulate.c	2026-12-29 20:41:03.144889681 +0800
++++ b/osfmk/arm64/nopac_emulate.c	2026-12-29 20:43:18.675030232 +0800
+@@ -1,14 +1,19 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ /*
+  * See nopac_emulate.h. The decoding core is free of kernel types, so the
+- * host test of the device repository (package/pacstrip/test_emulate.c)
++ * host test of the device repository (package/pacstrip/test_tbj607f_isa.c)
+  * compiles this file as it is.
+  *
+  * The FJCVTZS conversion follows darwin-lisa's pac_emulate.c
+  * (https://github.com/mateusseiboth/darwin-lisa, MIT, Copyright (c) 2026
+  * Mateus Seiboth): the IEEE-754 double is decoded by its integer fields, so
+  * no floating point is used in the kernel.
++ *
++ * TB-J607F (SM7225 / Cortex-A77 & A55) additions: LDAPR (FEAT_LRCPC),
++ * LDAPUR/STLUR (FEAT_LRCPC2), FRINTTS (FEAT_FRINTTS, pure integer), and
++ * FJCVTZS FPSR (IOC/IXC/IDC) + fast-path counter fixes.
+  */
++#include <stddef.h>
+ #include <arm64/nopac_emulate.h>
+ 
+ #define NZCV_N (1u << 31)
+@@ -16,6 +21,11 @@
+ #define NZCV_C (1u << 29)
+ #define NZCV_V (1u << 28)
+ 
++#define FPSR_IOC (1u << 0)      /* Invalid Operation cumulative exception */
++#define FPSR_IXC (1u << 4)      /* Inexact cumulative exception */
++#define FPSR_IDC (1u << 7)      /* Input Denormal cumulative exception */
++#define FPCR_FZ  (1u << 24)     /* Flush-to-zero mode */
++
+ static inline unsigned
+ field(uint32_t word, unsigned low, unsigned bits)
+ {
+@@ -43,6 +53,27 @@
+ 	return NOPAC_DONE;
+ }
+ 
++static int
++nopac_mem_load(struct nopac_context *context, uint64_t address, unsigned size, uint64_t *value)
++{
++	if (context->load_sized != NULL) {
++		return context->load_sized(context->cookie, address, size, value);
++	}
++	if (size == 8 && context->load64 != NULL) {
++		return context->load64(context->cookie, address, value);
++	}
++	return -1;
++}
++
++static int
++nopac_mem_store(struct nopac_context *context, uint64_t address, unsigned size, uint64_t value)
++{
++	if (context->store_sized != NULL) {
++		return context->store_sized(context->cookie, address, size, value);
++	}
++	return -1;
++}
++
+ /* PAC*, AUT*, XPAC* with register operands (data-processing, one source). */
+ static bool
+ is_pac_data_processing(uint32_t word)
+@@ -66,7 +97,7 @@
+ 	uint64_t address = (rn == 31 ? context->sp : context->x[rn]) + (uint64_t)offset;
+ 	uint64_t value;
+ 
+-	if (context->load64(context->cookie, address, &value) != 0) {
++	if (context->load64 == NULL || context->load64(context->cookie, address, &value) != 0) {
+ 		return NOPAC_FAULT;
+ 	}
+ 	set_reg(context, rt, value);
+@@ -80,46 +111,224 @@
+ 	return done(context);
+ }
+ 
++/* LDAPR (ARMv8.3 FEAT_LRCPC): acquire load, zero-extended. */
++static enum nopac_result
++emulate_ldapr(uint32_t word, struct nopac_context *context)
++{
++	unsigned size_log2 = field(word, 30, 2);
++	unsigned size = 1u << size_log2;
++	unsigned rt = field(word, 0, 5), rn = field(word, 5, 5);
++	uint64_t address = (rn == 31 ? context->sp : context->x[rn]);
++	uint64_t value = 0;
++
++	if (nopac_mem_load(context, address, size, &value) != 0) {
++		return NOPAC_FAULT;
++	}
++	if (size < 8) {
++		value &= (1ull << (size * 8)) - 1;
++	}
++	set_reg(context, rt, value);
++	return done(context);
++}
++
++/* LDAPUR / STLUR (ARMv8.4 FEAT_LRCPC2): unscaled offset acquire load / release store. */
++static enum nopac_result
++emulate_ldapur_stlur(uint32_t word, struct nopac_context *context)
++{
++	unsigned size_log2 = field(word, 30, 2);
++	unsigned size = 1u << size_log2;
++	unsigned opc = field(word, 22, 2);
++	unsigned rt = field(word, 0, 5), rn = field(word, 5, 5);
++	int32_t imm9 = (int32_t)field(word, 12, 9);
++	int64_t offset = (int64_t)((imm9 & 0x100) ? imm9 - 0x200 : imm9);
++	uint64_t address = (rn == 31 ? context->sp : context->x[rn]) + (uint64_t)offset;
++
++	/* Reserved encodings in LDAPUR/STLUR space. */
++	if ((opc == 2 && size_log2 == 3) || (opc == 3 && size_log2 >= 2)) {
++		return NOPAC_UNHANDLED;
++	}
++	if (opc == 0) {
++		if (nopac_mem_store(context, address, size, reg_or_zero(context, rt)) != 0) {
++			return NOPAC_FAULT;
++		}
++		return done(context);
++	}
++	uint64_t value = 0;
++	if (nopac_mem_load(context, address, size, &value) != 0) {
++		return NOPAC_FAULT;
++	}
++	if (size < 8) {
++		unsigned bits = size * 8;
++		value &= (1ull << bits) - 1;
++		if (opc == 2 || opc == 3) {
++			uint64_t sign_bit = 1ull << (bits - 1);
++			value = (value ^ sign_bit) - sign_bit;
++			if (opc == 3) {
++				value = (uint64_t)(uint32_t)value;
++			}
++		}
++	}
++	set_reg(context, rt, value);
++	return done(context);
++}
++
+ static enum nopac_result
+ emulate_fjcvtzs(uint32_t word, struct nopac_context *context)
+ {
+ 	uint64_t bits = context->d[field(word, 5, 5)];
+ 	uint64_t sign = bits >> 63, mantissa = bits & 0xFFFFFFFFFFFFFull;
+ 	uint32_t exponent = (uint32_t)(bits >> 52) & 0x7FF;
+-	uint32_t result = 0;
++	uint32_t result = 0, cause = 0;
+ 	bool exact = false;
+ 
+ 	if (!context->has_fp) {
+ 		return NOPAC_UNHANDLED;
+ 	}
+ 	if (exponent == 0x7FF) {
+-		/* NaN or infinity: 0, inexact */
++		/* NaN or infinity: 0, invalid operation */
++		cause = FPSR_IOC;
+ 	} else if (exponent == 0 && mantissa == 0) {
++		/* +0.0 is exact (Z=1); -0.0 sets Z=0 per ARMv8-A spec */
+ 		exact = sign == 0;
++	} else if (exponent == 0) {
++		/* Subnormal: |v| < 1.0, truncates to 0 */
++		cause = (context->fpcr & FPCR_FZ) ? FPSR_IDC : FPSR_IXC;
+ 	} else {
+-		uint64_t significand = exponent == 0 ? mantissa : (1ull << 52) | mantissa;
+-		int scale = exponent == 0 ? -1074 : (int)exponent - 1023 - 52;      /* value = significand * 2^scale */
+-		uint64_t magnitude;
+-		bool fraction = false, in_range = false;
++		uint64_t significand = (1ull << 52) | mantissa;
++		int scale = (int)exponent - 1023 - 52;      /* value = significand * 2^scale */
+ 
+ 		if (scale >= 0) {
+-			magnitude = scale >= 64 ? 0 : significand << scale;
+-		} else if (-scale >= 64) {
+-			magnitude = 0;
+-			fraction = true;
++			uint32_t mag32 = scale >= 32 ? 0 : (uint32_t)(significand << scale);
++			result = sign ? (uint32_t)(0u - mag32) : mag32;
++			cause = FPSR_IOC;
++		} else if (-scale > 52) {
++			/* 0 < |v| < 1.0: truncates to 0, inexact */
++			result = 0;
++			cause = FPSR_IXC;
+ 		} else {
+-			magnitude = significand >> -scale;
+-			fraction = (significand & ((1ull << -scale) - 1)) != 0;
+-			in_range = magnitude <= (sign ? 0x80000000ull : 0x7FFFFFFFull);
++			unsigned shift = (unsigned)(-scale);
++			uint64_t magnitude = significand >> shift;
++			bool fraction = (significand & ((1ull << shift) - 1)) != 0;
++			bool fits = magnitude <= (sign ? 0x80000000ull : 0x7FFFFFFFull);
++
++			result = sign ? (uint32_t)(0u - (uint32_t)magnitude) : (uint32_t)magnitude;
++			if (!fits) {
++				cause = FPSR_IOC;
++			} else if (fraction) {
++				cause = FPSR_IXC;
++			} else {
++				exact = true;
++			}
+ 		}
+-		result = sign ? (uint32_t)(0 - (uint32_t)magnitude) : (uint32_t)magnitude;
+-		exact = !fraction && in_range;
+ 	}
++	context->fpsr |= cause;
+ 	set_reg(context, field(word, 0, 5), result);
+ 	context->nzcv = exact ? NZCV_Z : 0;
+ 	return done(context);
+ }
+ 
++/*
++ * FRINT32Z, FRINT32X, FRINT64Z, FRINT64X (ARMv8.5 FEAT_FRINTTS).
++ * Pure integer IEEE-754 decoding so no floating-point instructions run in EL1.
++ */
++static enum nopac_result
++emulate_frintts(uint32_t word, struct nopac_context *context)
++{
++	bool is_double = field(word, 22, 1) != 0;
++	bool wide = field(word, 16, 1) != 0;
++	bool exact_x = field(word, 15, 1) != 0;
++	unsigned rd = field(word, 0, 5), rn = field(word, 5, 5);
++	unsigned frac_bits = is_double ? 52u : 23u;
++	unsigned total_bits = is_double ? 64u : 32u;
++	uint32_t exp_max = is_double ? 0x7FFu : 0xFFu;
++	int bias = is_double ? 1023 : 127;
++	int max_exp = wide ? 63 : 31;
++	uint64_t raw = is_double ? context->d[rn] : (uint32_t)context->d[rn];
++	uint64_t sign = raw >> (total_bits - 1);
++	uint32_t exp = (uint32_t)((raw >> frac_bits) & exp_max);
++	uint64_t frac = raw & ((1ull << frac_bits) - 1);
++	uint64_t limit_neg = is_double
++	    ? (wide ? 0xC3E0000000000000ull : 0xC1E0000000000000ull)
++	    : (wide ? 0xDF000000ull : 0xCF000000ull);
++	uint64_t one_signed = is_double
++	    ? (sign ? 0xBFF0000000000000ull : 0x3FF0000000000000ull)
++	    : (sign ? 0xBF800000ull : 0x3F800000ull);
++	uint64_t zero_signed = sign << (total_bits - 1);
++	uint64_t result = raw;
++
++	if (!context->has_fp) {
++		return NOPAC_UNHANDLED;
++	}
++	if (exp == exp_max) {
++		/* NaN or infinity -> negative limit + IOC */
++		result = limit_neg;
++		context->fpsr |= FPSR_IOC;
++	} else if (exp == 0 && frac == 0) {
++		/* Preserve +0.0 / -0.0 with no exception flags */
++		result = raw;
++	} else {
++		int e = exp == 0 ? (1 - bias) : ((int)exp - bias);
++		uint64_t sig = exp == 0 ? frac : ((1ull << frac_bits) | frac);
++		unsigned rmode = exact_x ? ((context->fpcr >> 22) & 3u) : 3u;
++
++		if (e >= max_exp) {
++			if (sign && e == max_exp && frac == 0) {
++				result = raw;           /* exact -limit is in range */
++			} else {
++				result = limit_neg;
++				context->fpsr |= FPSR_IOC;
++			}
++		} else if (e < 0) {
++			bool round_up = false;
++			if (rmode == 0) {
++				round_up = (e == -1 && frac != 0);
++			} else if (rmode == 1) {
++				round_up = (sign == 0);
++			} else if (rmode == 2) {
++				round_up = (sign != 0);
++			}
++			result = round_up ? one_signed : zero_signed;
++			context->fpsr |= FPSR_IXC;
++		} else if (e < (int)frac_bits) {
++			unsigned fshift = frac_bits - (unsigned)e;
++			uint64_t fmask = (1ull << fshift) - 1;
++			uint64_t rem = sig & fmask;
++			uint64_t int_sig = sig & ~fmask;
++
++			if (rem != 0) {
++				uint64_t half = 1ull << (fshift - 1);
++				bool round_up = false;
++				if (rmode == 0) {
++					round_up = rem > half || (rem == half && ((int_sig >> fshift) & 1));
++				} else if (rmode == 1) {
++					round_up = (sign == 0);
++				} else if (rmode == 2) {
++					round_up = (sign != 0);
++				}
++				if (round_up) {
++					int_sig += (1ull << fshift);
++				}
++				uint32_t out_exp = exp;
++				uint64_t out_frac = int_sig & ((1ull << frac_bits) - 1);
++				if (int_sig == (1ull << (frac_bits + 1))) {
++					out_exp++;
++					out_frac = 0;
++				}
++				if ((int)out_exp - bias >= max_exp &&
++				    !(sign && (int)out_exp - bias == max_exp && out_frac == 0)) {
++					result = limit_neg;
++					context->fpsr |= FPSR_IOC;
++				} else {
++					result = zero_signed | ((uint64_t)out_exp << frac_bits) | out_frac;
++					context->fpsr |= FPSR_IXC;
++				}
++			}
++		}
++	}
++	context->d[rd] = is_double ? result : (uint32_t)result;
++	return done(context);
++}
++
+ /* RMIF Xn, #shift, #mask: the selected flags come from Xn rotated right by shift. */
+ static enum nopac_result
+ emulate_rmif(uint32_t word, struct nopac_context *context)
+@@ -185,9 +394,18 @@
+ 	if ((word & 0xFF200400u) == 0xF8200400u) {              /* LDRAA, LDRAB */
+ 		return emulate_load(word, context);
+ 	}
+-	if ((word & 0xFFFFFC00u) == 0x1E7E0000u) {              /* FJCVTZS */
++	if ((word & 0x3FFFFC00u) == 0x38BFC000u) {              /* LDAPR (FEAT_LRCPC) */
++		return emulate_ldapr(word, context);
++	}
++	if ((word & 0x3F200C00u) == 0x19000000u) {              /* LDAPUR, STLUR (FEAT_LRCPC2) */
++		return emulate_ldapur_stlur(word, context);
++	}
++	if ((word & 0xFFFFFC00u) == 0x1E7E0000u) {              /* FJCVTZS (FEAT_JSCVT) */
+ 		return emulate_fjcvtzs(word, context);
+ 	}
++	if ((word & 0xFFBE7C00u) == 0x1E284000u) {              /* FRINT32Z/X, FRINT64Z/X (FEAT_FRINTTS) */
++		return emulate_frintts(word, context);
++	}
+ 	if ((word & 0xFFFFF0FFu) == 0xD503405Fu ||              /* MSR DIT, #imm */
+ 	    (word & 0xFFFFFFE0u) == 0xD51B42A0u ||              /* MSR DIT, Xt */
+ 	    word == 0xD50330FFu) {                              /* SB */
+@@ -226,7 +444,8 @@
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+ #include <libkern/OSAtomic.h>
+-#include <vm/vm_map_xnu.h>      /* copyin() */
++#include <string.h>
++#include <vm/vm_map_xnu.h>      /* copyin(), copyout() */
+ 
+ /* Instructions emulated since boot, for diagnostics (sysctl-free: read with a debugger or the boot log). */
+ uint64_t nopac_emulated_user;
+@@ -246,6 +465,61 @@
+ 	return 0;
+ }
+ 
++static int
++nopac_load_sized_user(void *cookie __unused, uint64_t address, unsigned size, uint64_t *value)
++{
++	uint64_t tmp = 0;
++	int err = copyin((user_addr_t)address, &tmp, size);
++	if (err == 0) {
++		__atomic_thread_fence(__ATOMIC_ACQUIRE);
++		*value = tmp;
++	}
++	return err == 0 ? 0 : -1;
++}
++
++static int
++nopac_store_sized_user(void *cookie __unused, uint64_t address, unsigned size, uint64_t value)
++{
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++	return copyout(&value, (user_addr_t)address, size) == 0 ? 0 : -1;
++}
++
++static int
++nopac_load_sized_kernel(void *cookie __unused, uint64_t address, unsigned size, uint64_t *value)
++{
++	if ((address & (size - 1)) == 0) {
++		switch (size) {
++		case 1: *value = __atomic_load_n((const uint8_t *)address, __ATOMIC_ACQUIRE); return 0;
++		case 2: *value = __atomic_load_n((const uint16_t *)address, __ATOMIC_ACQUIRE); return 0;
++		case 4: *value = __atomic_load_n((const uint32_t *)address, __ATOMIC_ACQUIRE); return 0;
++		case 8: *value = __atomic_load_n((const uint64_t *)address, __ATOMIC_ACQUIRE); return 0;
++		default: return -1;
++		}
++	}
++	uint64_t tmp = 0;
++	memcpy(&tmp, (const void *)address, size);
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	*value = tmp;
++	return 0;
++}
++
++static int
++nopac_store_sized_kernel(void *cookie __unused, uint64_t address, unsigned size, uint64_t value)
++{
++	if ((address & (size - 1)) == 0) {
++		switch (size) {
++		case 1: __atomic_store_n((uint8_t *)address, (uint8_t)value, __ATOMIC_RELEASE); return 0;
++		case 2: __atomic_store_n((uint16_t *)address, (uint16_t)value, __ATOMIC_RELEASE); return 0;
++		case 4: __atomic_store_n((uint32_t *)address, (uint32_t)value, __ATOMIC_RELEASE); return 0;
++		case 8: __atomic_store_n((uint64_t *)address, value, __ATOMIC_RELEASE); return 0;
++		default: return -1;
++		}
++	}
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	memcpy((void *)address, &value, size);
++	return 0;
++}
++
+ /* apollo: which instructions still trap, one in 16 counted; package/gpu/A650Service.cpp logs the leaders. Races lose a count. */
+ #define NOPAC_HOT       1024
+ struct nopac_hot { uint64_t pc; uint32_t count; uint32_t word; };
+@@ -298,16 +572,18 @@
+ nopac_emulate_trap(arm_saved_state_t *state, uint32_t instruction)
+ {
+ 	struct nopac_context context = {};
++	arm_neon_saved_state_t *neon = NULL;
+ 	bool kernel;
+ 
+ 	if (!is_saved_state64(state)) {
+ 		return false;
+ 	}
++	kernel = PSR64_IS_KERNEL(get_saved_state_cpsr(state));
+ 	nopac_note(get_saved_state_pc(state), instruction);
+ 	if (nopac_emulate_branch(state, instruction)) {
++		OSIncrementAtomic64((SInt64 *)(kernel ? &nopac_emulated_kernel : &nopac_emulated_user));
+ 		return true;
+ 	}
+-	kernel = PSR64_IS_KERNEL(get_saved_state_cpsr(state));
+ 	for (unsigned i = 0; i < 29; i++) {
+ 		context.x[i] = get_saved_state_reg(state, i);
+ 	}
+@@ -317,14 +593,18 @@
+ 	context.pc = get_saved_state_pc(state);
+ 	context.nzcv = get_saved_state_cpsr(state) & PSR64_NZCV_MASK;
+ 	context.load64 = kernel ? nopac_load_kernel : nopac_load_user;
++	context.load_sized = kernel ? nopac_load_sized_kernel : nopac_load_sized_user;
++	context.store_sized = kernel ? nopac_store_sized_kernel : nopac_store_sized_user;
+ 	if (!kernel) {
+ 		/* An EL0 synchronous exception has spilled the NEON registers to the thread before C code runs. */
+-		arm_neon_saved_state_t *neon = current_thread()->machine.uNeon;
++		neon = current_thread()->machine.uNeon;
+ 		if (neon != NULL) {
+ 			const arm_neon_saved_state64_t *registers = neon_state64(neon);
+ 			for (unsigned i = 0; i < 32; i++) {
+ 				context.d[i] = registers->v.d[i][0];
+ 			}
++			context.fpcr = registers->fpcr;
++			context.fpsr = registers->fpsr;
+ 			context.has_fp = true;
+ 		}
+ 	}
+@@ -350,6 +630,18 @@
+ 	if (context.nzcv != before.nzcv) {
+ 		set_saved_state_cpsr(state, (get_saved_state_cpsr(state) & ~PSR64_NZCV_MASK) | (context.nzcv & PSR64_NZCV_MASK));
+ 	}
++	if (neon != NULL) {
++		arm_neon_saved_state64_t *registers = neon_state64(neon);
++		for (unsigned i = 0; i < 32; i++) {
++			if (context.d[i] != before.d[i]) {
++				registers->v.d[i][0] = context.d[i];
++				registers->v.d[i][1] = 0;
++			}
++		}
++		if (context.fpsr != before.fpsr) {
++			registers->fpsr = context.fpsr;
++		}
++	}
+ 	set_saved_state_pc(state, context.pc);
+ 	OSIncrementAtomic64((SInt64 *)(kernel ? &nopac_emulated_kernel : &nopac_emulated_user));
+ 	return true;
+--- a/osfmk/arm64/nopac_emulate.h	2026-12-29 20:41:03.140506716 +0800
++++ b/osfmk/arm64/nopac_emulate.h	2026-12-29 20:41:43.440602620 +0800
+@@ -9,7 +9,8 @@
+  * traps as an undefined instruction and is emulated here: code generated at
+  * run time (a JIT), pages the pager left alone, and the forms that have no
+  * 4-byte replacement (LDRAA/LDRAB with an offset outside the LDR/LDUR range,
+- * FJCVTZS).
++ * FJCVTZS), plus post-ARMv8.2 instructions absent on SM7225 Cortex-A77/A55
++ * (LDAPR, LDAPUR/STLUR, FRINTTS).
+  *
+  * No pointer is ever signed on this CPU, so signing, authenticating and
+  * stripping are the identity, exactly as the rewrite makes them.
+@@ -30,11 +31,17 @@
+ 	uint64_t x[31];         /* X0..X30 */
+ 	uint64_t sp;
+ 	uint64_t pc;            /* address of the instruction */
+-	uint64_t d[32];         /* low 64 bits of V0..V31 (FJCVTZS source) */
++	uint64_t d[32];         /* low 64 bits of V0..V31 (FJCVTZS / FRINTTS) */
+ 	uint32_t nzcv;          /* PSTATE.NZCV in bits 31..28 */
+-	bool     has_fp;        /* d[] is valid */
++	uint32_t fpcr;          /* FPCR (RMode bits 23..22, FZ bit 24) */
++	uint32_t fpsr;          /* FPSR (IOC bit 0, IXC bit 4, IDC bit 7) */
++	bool     has_fp;        /* d[], fpcr, fpsr are valid */
+ 	/* Reads 8 bytes; returns 0 on success. */
+ 	int    (*load64)(void *cookie, uint64_t address, uint64_t *value);
++	/* Reads 1, 2, 4 or 8 bytes with acquire semantics; returns 0 on success. */
++	int    (*load_sized)(void *cookie, uint64_t address, unsigned size, uint64_t *value);
++	/* Writes 1, 2, 4 or 8 bytes with release semantics; returns 0 on success. */
++	int    (*store_sized)(void *cookie, uint64_t address, unsigned size, uint64_t value);
+ 	void    *cookie;
+ };
+ 

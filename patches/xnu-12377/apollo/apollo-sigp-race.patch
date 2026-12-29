@@ -1,0 +1,31 @@
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -419,8 +419,9 @@
+ 	if ((os_atomic_load(&target_proc->cpu_flags, relaxed) & (InitState | StartedState)) != (InitState | StartedState)) {
+ 		return false;
+ 	}
+-	os_atomic_andnot(&target_proc->cpu_signal, SIGPdisabled, acq_rel);
++	/* apollo: counted before the flag goes, so that whoever sees it gone sees the count too (assert_ml_cpu_signal_is_enabled) */
+ 	os_atomic_inc(&sheng_sigp_recovered, relaxed);
++	os_atomic_andnot(&target_proc->cpu_signal, SIGPdisabled, acq_rel);
+ 	return true;
+ }
+ 
+@@ -942,9 +943,14 @@
+ {
+ 	if (enabled) {
+ 		assert((getCpuDatap()->cpu_signal & SIGPdisabled) == 0);
+-	} else if (os_atomic_load(&sheng_sigp_recovered, relaxed) == 0) {
+-		/* sheng (UniXNU): sheng_sigp_recover can enable a core that is on its way here, and a signal may then be pending. */
+-		assert3u(getCpuDatap()->cpu_signal, ==, SIGPdisabled);
++	} else {
++		/* sheng (UniXNU): sheng_sigp_recover can enable a core that is on its way here, and a signal may then be pending.
++		 * apollo: the signal is read first, the count after it: the other way round a recovery in between panicked. */
++		uint32_t signal = os_atomic_load(&getCpuDatap()->cpu_signal, acquire);
++
++		if (os_atomic_load(&sheng_sigp_recovered, relaxed) == 0) {
++			assert3u(signal, ==, SIGPdisabled);
++		}
+ 	}
+ }
+ 

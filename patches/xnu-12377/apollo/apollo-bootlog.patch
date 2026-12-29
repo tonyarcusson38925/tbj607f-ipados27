@@ -1,0 +1,767 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index e8db5d8..ff69efd 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1,4 +1,7 @@
+ #include <kern/boot_progress.h>
++#if __arm64__
++#include <arm64/bootlog.h>
++#endif
+ /*
+  * Copyright (c) 2007-2024 Apple Inc. All rights reserved.
+  *
+@@ -590,6 +593,9 @@ arm_init(
+ 	boot_progress_stage("arm_vm_init enter");
+ 	arm_vm_init(xmaxmem, args);
+ 	boot_progress_stage("arm_vm_init returned");
++#if __arm64__
++	bootlog_init();
++#endif
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+diff --git a/osfmk/arm64/bootlog.c b/osfmk/arm64/bootlog.c
+new file mode 100644
+index 0000000..379faa9
+--- /dev/null
++++ b/osfmk/arm64/bootlog.c
+@@ -0,0 +1,555 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/*
++ * Boot log in a Linux ramoops console zone; see bootlog.h.
++ *
++ * The zone layout is Linux's struct persistent_ram_buffer (fs/pstore/ram_core.c)
++ * without ECC: a signature, the write position, the number of valid bytes and
++ * the text as a ring. The zone must lie outside the memory the kernel manages
++ * (the firmware reserves it) and is mapped as device memory, so a byte is in
++ * DRAM when the store completes and a reset loses nothing.
++ */
++#include <arm64/bootlog.h>
++#include <arm64/proc_reg.h>
++#include <kern/startup.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <stdint.h>
++#include <string.h>
++
++#define PERSISTENT_RAM_SIG      0x43474244u     /* "DBGC" */
++#define BOOTLOG_DEFAULT_SIZE    0x200000u
++#define BOOTLOG_EARLY_SIZE      0x4000u
++#define PSCI_SYSTEM_RESET       0x84000009u
++
++struct persistent_ram_buffer {
++	uint32_t sig;
++	uint32_t start;
++	uint32_t size;
++	uint8_t  data[];
++};
++
++static volatile struct persistent_ram_buffer *bootlog_zone;
++static uint32_t bootlog_capacity;
++static volatile uint32_t bootlog_position;      /* bytes written since the log opened */
++static volatile uint32_t bootlog_inflight;      /* concurrent bootlog_store writers */
++static void (*volatile bootlog_usb_poll_fn)(void);
++static uint64_t bootlog_deadline;               /* counter value of the timed reset; 0: none */
++static bool bootlog_panic_reset = true;
++static bool bootlog_psci_hvc;
++static bool bootlog_trace_all_procs;
++
++/* Qualcomm APSS watchdog (Linux drivers/watchdog/qcom-wdt.c): counter reset and enable registers. */
++#define APSS_WDT_RST            0x04
++#define APSS_WDT_EN             0x08
++static volatile uint32_t *bootlog_wdt;
++static uint64_t bootlog_wdt_fed;                /* counter value of the last feed */
++static uint64_t bootlog_second;                 /* counter ticks in a second */
++static uint64_t bootlog_opened;                 /* counter value when the log opened */
++
++/* What is printed before the zone is mapped. */
++static char bootlog_early[BOOTLOG_EARLY_SIZE];
++static volatile uint32_t bootlog_early_length;
++
++static inline uint64_t
++bootlog_counter(void)
++{
++	return __builtin_arm_rsr64("CNTVCT_EL0");
++}
++
++bool
++bootlog_active(void)
++{
++	return bootlog_zone != NULL;
++}
++
++void
++bootlog_reset(void)
++{
++	register uint64_t x0 __asm__("x0") = PSCI_SYSTEM_RESET;
++
++	(void)ml_set_interrupts_enabled(FALSE);
++	if (bootlog_psci_hvc) {
++		__asm__ volatile ("hvc #0" : "+r"(x0) : : "x1", "x2", "x3");
++	} else {
++		__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3");
++	}
++	for (;;) {
++		__asm__ volatile ("wfi");
++	}
++}
++
++static inline void
++bootlog_store(char c)
++{
++	volatile struct persistent_ram_buffer *zone = bootlog_zone;
++	OSIncrementAtomic((volatile SInt32 *)&bootlog_inflight);
++	uint32_t position = OSIncrementAtomic((volatile SInt32 *)&bootlog_position);
++
++	zone->data[position % bootlog_capacity] = (uint8_t)c;
++	/*
++	 * Several CPUs can be here at once and the header is not updated
++	 * atomically with the byte; a later store repairs it. The reader gets
++	 * the ring from `start` on, then the bytes before it.
++	 */
++	zone->start = (position + 1) % bootlog_capacity;
++	zone->size = (position + 1) < bootlog_capacity ? (position + 1) : bootlog_capacity;
++	__asm__ volatile ("dmb ishst" ::: "memory");
++	OSDecrementAtomic((volatile SInt32 *)&bootlog_inflight);
++}
++
++uint32_t
++bootlog_total_written(void)
++{
++	return bootlog_position;
++}
++
++uint32_t
++bootlog_read_from(uint32_t *cursor, char *dst, uint32_t max_len)
++{
++	volatile struct persistent_ram_buffer *zone = bootlog_zone;
++	if (zone == NULL || bootlog_capacity == 0 || cursor == NULL || dst == NULL || max_len == 0) {
++		return 0;
++	}
++	for (unsigned wait = 0; wait < 1000 && bootlog_inflight != 0; wait++) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	__asm__ volatile ("dmb ishld" ::: "memory");
++	uint32_t end = bootlog_position;
++	uint32_t cur = *cursor;
++	uint32_t avail = end - cur;
++	if (avail == 0) {
++		return 0;
++	}
++	if (avail > bootlog_capacity) {
++		cur = end - bootlog_capacity;
++		avail = bootlog_capacity;
++	}
++	if (avail > max_len) {
++		avail = max_len;
++	}
++	for (uint32_t i = 0; i < avail; i++) {
++		dst[i] = (char)zone->data[(cur + i) % bootlog_capacity];
++	}
++	*cursor = cur + avail;
++	return avail;
++}
++
++void
++bootlog_register_usb_poll(void (*fn)(void))
++{
++	bootlog_usb_poll_fn = fn;
++}
++
++void
++bootlog_putc(char c)
++{
++	if (c == '\r') {
++		return;
++	}
++	if (bootlog_zone == NULL) {
++		uint32_t at = OSIncrementAtomic((volatile SInt32 *)&bootlog_early_length);
++		if (at < BOOTLOG_EARLY_SIZE) {
++			bootlog_early[at] = c;
++		}
++		if (c == '\n') {
++			bootlog_poll();
++		}
++		return;
++	}
++	bootlog_store(c);
++	if (c == '\n') {
++		bootlog_poll();
++	}
++}
++
++void
++bootlog_poll(void)
++{
++	void (*usb_poll)(void) = bootlog_usb_poll_fn;
++	if (usb_poll != NULL) {
++		usb_poll();
++	}
++	if (bootlog_wdt != NULL) {
++		uint64_t now = bootlog_counter();
++
++		/* Racing CPUs only feed it twice. */
++		if (now - bootlog_wdt_fed >= bootlog_second) {
++			bootlog_wdt_fed = now;
++			bootlog_wdt[APSS_WDT_RST / 4] = 1;
++		}
++	}
++	if (bootlog_deadline != 0 && bootlog_counter() >= bootlog_deadline) {
++		static const char text[] = "\nbootlog: timed reset\n";
++
++		bootlog_deadline = 0;
++		for (unsigned i = 0; i < sizeof(text) - 1; i++) {
++			bootlog_store(text[i]);
++		}
++		bootlog_reset();
++	}
++}
++
++static void
++bootlog_text(const char *text)
++{
++	while (*text) {
++		bootlog_putc(*text++);
++	}
++}
++
++static void
++bootlog_number(uint64_t value, unsigned digits)
++{
++	char text[21];
++	unsigned at = sizeof(text) - 1;
++
++	text[at] = 0;
++	do {
++		text[--at] = (char)('0' + value % 10);
++		value /= 10;
++	} while (at > 0 && (value != 0 || sizeof(text) - 1 - at < digits));
++	bootlog_text(&text[at]);
++}
++
++static void
++bootlog_stamp(void)
++{
++	uint64_t ticks = bootlog_counter() - bootlog_opened, second = bootlog_second ? bootlog_second : 1;
++
++	bootlog_putc('[');
++	bootlog_number(ticks / second, 1);
++	bootlog_putc('.');
++	bootlog_number(ticks % second * 1000 / second, 3);
++	bootlog_text("] ");
++}
++
++void
++bootlog_stage(const char *stage)
++{
++	if (bootlog_zone == NULL) {
++		return;
++	}
++	bootlog_stamp();
++	bootlog_text(stage);
++	if (stage[0] == 0 || stage[strlen(stage) - 1] != '\n') {
++		bootlog_putc('\n');
++	}
++}
++
++void
++bootlog_process(int pid, const char *name, const char *stage)
++{
++	if (bootlog_zone == NULL) {
++		return;
++	}
++	if (!bootlog_trace_all_procs && pid > 32 && (!stage || strcmp(stage, "exec process signature REFUSED") != 0)) {
++		bool key_proc = name && (
++			strcmp(name, "SpringBoard") == 0 ||
++			strcmp(name, "backboardd") == 0 ||
++			strcmp(name, "lsd") == 0 ||
++			strcmp(name, "securityd") == 0 ||
++			strcmp(name, "mobileactivationd") == 0 ||
++			strcmp(name, "lockdownd") == 0 ||
++			strcmp(name, "PurpleBuddy") == 0 ||
++			strcmp(name, "Setup") == 0 ||
++			strcmp(name, "PosterBoard") == 0 ||
++			strcmp(name, "AccessibilityUIServer") == 0);
++		if (!key_proc || !stage || strcmp(stage, "exec thread signature returned") != 0) {
++			return;
++		}
++	}
++	bootlog_stamp();
++	bootlog_text(name);
++	bootlog_putc('[');
++	bootlog_number((uint64_t)(pid < 0 ? 0 : pid), 1);
++	bootlog_text("] ");
++	bootlog_text(stage);
++	bootlog_putc('\n');
++}
++
++void
++bootlog_panic_halt(void)
++{
++	if (bootlog_zone == NULL || !bootlog_panic_reset) {
++		return;
++	}
++	/* Leave the panic text on the screen for a moment, then give the phone back to its own system. */
++	uint64_t until = bootlog_counter() + 5 * __builtin_arm_rsr64("CNTFRQ_EL0");
++	while (bootlog_counter() < until) {
++	}
++	bootlog_reset();
++}
++
++/* Primary DWC3 and QSCRATCH offsets from Apollo's Android device tree
++ * (ssusb@a600000) and Linux sm8250.dtsi (usb@a6f8800). */
++static void
++bootlog_usb_register(const char *name, uint32_t value)
++{
++	static const char hex[] = "0123456789abcdef";
++	bootlog_text(name);
++	bootlog_text("=0x");
++	for (int shift = 28; shift >= 0; shift -= 4) {
++		bootlog_putc(hex[(value >> shift) & 0xf]);
++	}
++}
++
++static void
++bootlog_usb_uint(const char *name, uint32_t value)
++{
++	bootlog_text(name);
++	bootlog_text("=");
++	bootlog_number(value, 1);
++}
++
++static void
++bootlog_probe_smmu_sid0(void)
++{
++	volatile uint32_t *smmu = (volatile uint32_t *)ml_io_map(0x15000000, 0x100000);
++	if (smmu == NULL) {
++		bootlog_stage("Apollo USB probe: apps_smmu map failed");
++		return;
++	}
++	uint32_t scr0 = smmu[0x00 / 4];
++	uint32_t idr0 = smmu[0x20 / 4];
++	uint32_t idr1 = smmu[0x24 / 4];
++	uint32_t idr2 = smmu[0x28 / 4];
++	uint32_t gfsr = smmu[0x48 / 4];
++	uint32_t count = idr0 & 0xffu;
++	uint32_t banks = idr1 & 0xffu;
++	uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if (count > 128u) {
++		count = 128u;
++	}
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB smmu: scr0", scr0);
++	bootlog_usb_register(" gfsr", gfsr);
++	bootlog_usb_register(" idr0", idr0);
++	bootlog_usb_register(" idr1", idr1);
++	bootlog_usb_register(" idr2", idr2);
++	bootlog_putc('\n');
++
++	uint32_t matches = 0;
++	for (uint32_t idx = 0; idx < count; idx++) {
++		uint32_t smr = smmu[(0x800u + 4u * idx) / 4u];
++		if (!(smr & 0x80000000u)) {
++			continue;
++		}
++		uint32_t mask = (smr >> 16) & 0x7fffu;
++		if (((smr & 0xffffu) & ~mask) != 0u) {
++			continue;
++		}
++		matches++;
++		uint32_t s2cr = smmu[(0xc00u + 4u * idx) / 4u];
++		uint32_t bank = s2cr & 0xffu;
++		uint32_t refs = 0;
++		for (uint32_t j = 0; j < count; j++) {
++			uint32_t o_smr = smmu[(0x800u + 4u * j) / 4u];
++			if (!(o_smr & 0x80000000u)) {
++				continue;
++			}
++			uint32_t o_s2cr = smmu[(0xc00u + 4u * j) / 4u];
++			if (((o_s2cr >> 16) & 3u) == 0u && (o_s2cr & 0xffu) == bank) {
++				refs++;
++			}
++		}
++		bootlog_stamp();
++		bootlog_usb_uint("Apollo USB sid0: slot", idx);
++		bootlog_usb_register(" smr", smr);
++		bootlog_usb_register(" s2cr", s2cr);
++		bootlog_usb_uint(" bank", bank);
++		bootlog_usb_uint(" refs", refs);
++		if (bank < banks && (pages + bank) * 4096u <= 0xd0000u) {
++			uint32_t cbar = smmu[(0x1000u + 4u * bank) / 4u];
++			uint32_t cba2r = smmu[(0x1800u + 4u * bank) / 4u];
++			uint32_t cb_off = (pages + bank) * 4096u;
++			uint32_t sctlr = smmu[cb_off / 4u];
++			uint32_t ttbr0_lo = smmu[(cb_off + 0x20u) / 4u];
++			uint32_t ttbr0_hi = smmu[(cb_off + 0x24u) / 4u];
++			bootlog_usb_register(" cbar", cbar);
++			bootlog_usb_register(" cba2r", cba2r);
++			bootlog_usb_register(" sctlr", sctlr);
++			bootlog_usb_register(" ttbr0_lo", ttbr0_lo);
++			bootlog_usb_register(" ttbr0_hi", ttbr0_hi);
++		}
++		bootlog_putc('\n');
++	}
++	if (matches == 0) {
++		bootlog_stage("Apollo USB sid0: no valid SMR match for stream 0");
++	}
++}
++
++static void
++bootlog_probe_usb(void)
++{
++	uint64_t enabled = 0;
++	if (!PE_parse_boot_argn("apollo-usb-probe", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	/* Linux gcc-sm8250: primary GDSC, controller clocks, and PHY BCRs. */
++	volatile uint32_t *gcc = (volatile uint32_t *)ml_io_map(0x0010f000, 0x1000);
++	volatile uint32_t *gcc_phy = (volatile uint32_t *)ml_io_map(0x00112000, 0x1000);
++	volatile uint32_t *gcc_ahb = (volatile uint32_t *)ml_io_map(0x0016a000, 0x1000);
++	if (gcc == NULL) {
++		bootlog_stage("Apollo USB probe: GCC map failed");
++		return;
++	}
++	uint32_t power = gcc[0x004 / 4];
++	uint32_t master = gcc[0x010 / 4];
++	uint32_t sleep = gcc[0x018 / 4];
++	uint32_t mock = gcc[0x01c / 4];
++	uint32_t config = gcc[0x07c / 4];
++	uint32_t aggre = gcc[0x080 / 4];
++	uint32_t qusb2_bcr = gcc_phy != NULL ? gcc_phy[0x000 / 4] : 0xffffffffu;
++	uint32_t ahb_bcr = gcc_ahb != NULL ? gcc_ahb[0x000 / 4] : 0xffffffffu;
++	uint32_t ahb_cbcr = gcc_ahb != NULL ? gcc_ahb[0x004 / 4] : 0xffffffffu;
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB probe: gdsc", power);
++	bootlog_usb_register(" master", master);
++	bootlog_usb_register(" sleep", sleep);
++	bootlog_usb_register(" mock", mock);
++	bootlog_usb_register(" config", config);
++	bootlog_usb_register(" aggre", aggre);
++	bootlog_putc('\n');
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB bcr: usb30", gcc[0x000 / 4]);
++	bootlog_usb_register(" qusb2", qusb2_bcr);
++	bootlog_usb_register(" ahb_bcr", ahb_bcr);
++	bootlog_usb_register(" ahb_cbcr", ahb_cbcr);
++	bootlog_putc('\n');
++
++	bootlog_probe_smmu_sid0();
++
++	if (!(power & (1u << 31)) || ((master | config) & (1u << 31))) {
++		bootlog_stage("Apollo USB probe: controller off or clock halted; skipping USB MMIO");
++		return;
++	}
++	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(0x0a60c000, 0x1000);
++	volatile uint32_t *scratch = (volatile uint32_t *)ml_io_map(0x0a6f8000, 0x1000);
++	volatile uint32_t *eud = (volatile uint32_t *)ml_io_map(0x088e2000, 0x1000);
++	if (core == NULL || scratch == NULL) {
++		bootlog_stage("Apollo USB probe: MMIO map failed");
++		return;
++	}
++	uint32_t id = core[0x120 / 4];
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB probe: id", id);
++	bootlog_usb_register(" ghw0", core[0x140 / 4]);
++	bootlog_usb_register(" ghw1", core[0x144 / 4]);
++	bootlog_usb_register(" ghw2", core[0x148 / 4]);
++	bootlog_usb_register(" ghw3", core[0x14c / 4]);
++	bootlog_putc('\n');
++	if ((id >> 16) != 0x5533 && (id >> 16) != 0x3331) {
++		return;
++	}
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB qscratch: gen", scratch[0x808 / 4]);
++	bootlog_usb_register(" hs", scratch[0x810 / 4]);
++	bootlog_usb_register(" ss", scratch[0x830 / 4]);
++	bootlog_usb_register(" pwr_stat", scratch[0x838 / 4]);
++	bootlog_usb_register(" eud", eud != NULL ? eud[0] : 0xffffffffu);
++	bootlog_putc('\n');
++
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB probe: session", scratch[0x810 / 4]);
++	bootlog_usb_register(" gctl", core[0x110 / 4]);
++	bootlog_usb_register(" gsts", core[0x118 / 4]);
++	bootlog_usb_register(" usb2phy", core[0x200 / 4]);
++	bootlog_usb_register(" usb3pipe", core[0x2c0 / 4]);
++	bootlog_usb_register(" dcfg", core[0x700 / 4]);
++	bootlog_usb_register(" dctl", core[0x704 / 4]);
++	bootlog_usb_register(" devten", core[0x708 / 4]);
++	bootlog_usb_register(" dsts", core[0x70c / 4]);
++	bootlog_usb_register(" dalepena", core[0x720 / 4]);
++	bootlog_putc('\n');
++
++	bootlog_stamp();
++	bootlog_usb_register("Apollo USB evnt: lo", core[0x400 / 4]);
++	bootlog_usb_register(" hi", core[0x404 / 4]);
++	bootlog_usb_register(" siz", core[0x408 / 4]);
++	bootlog_usb_register(" cnt", core[0x40c / 4]);
++	bootlog_usb_register(" gtx0", core[0x300 / 4]);
++	bootlog_usb_register(" grx0", core[0x380 / 4]);
++	bootlog_putc('\n');
++
++	if (qusb2_bcr == 0u && ahb_bcr == 0u) {
++		volatile uint32_t *hsphy = (volatile uint32_t *)ml_io_map(0x088e3000, 0x1000);
++		if (hsphy != NULL) {
++			bootlog_stamp();
++			bootlog_usb_register("Apollo USB hsphy: utmi0", hsphy[0x3c / 4]);
++			bootlog_usb_register(" utmi1", hsphy[0x40 / 4]);
++			bootlog_usb_register(" cmn0", hsphy[0x54 / 4]);
++			bootlog_usb_register(" cmn1", hsphy[0x58 / 4]);
++			bootlog_usb_register(" cmn2", hsphy[0x5c / 4]);
++			bootlog_usb_register(" cmn3", hsphy[0x60 / 4]);
++			bootlog_usb_register(" cmn4", hsphy[0x64 / 4]);
++			bootlog_putc('\n');
++		}
++	}
++}
++
++void
++bootlog_init(void)
++{
++	uint64_t address = 0, size = BOOTLOG_DEFAULT_SIZE, seconds = 0, on_panic = 1, wdt = 0, wdt_off = 0;
++	char conduit[8] = "";
++
++	bootlog_second = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (bootlog_wdt == NULL && PE_parse_boot_argn("bootlog-wdt", &wdt, sizeof(wdt)) && wdt != 0) {
++		volatile uint32_t *registers = (volatile uint32_t *)ml_io_map((vm_offset_t)wdt, 0x1000);
++
++		(void)PE_parse_boot_argn("bootlog-wdt-off", &wdt_off, sizeof(wdt_off));
++		if (registers != NULL && wdt_off != 0) {
++			registers[APSS_WDT_EN / 4] = 0;
++		} else if (registers != NULL) {
++			registers[APSS_WDT_RST / 4] = 1;
++			bootlog_wdt_fed = bootlog_counter();
++			bootlog_wdt = registers;
++		}
++	}
++	if (bootlog_zone != NULL || !PE_parse_boot_argn("bootlog", &address, sizeof(address)) || address == 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("bootlog-size", &size, sizeof(size));
++	(void)PE_parse_boot_argn("bootlog-reset", &seconds, sizeof(seconds));
++	if (PE_parse_boot_argn("bootlog-panic", &on_panic, sizeof(on_panic))) {
++		bootlog_panic_reset = on_panic != 0;
++	}
++	if (PE_parse_boot_argn("bootlog-psci", conduit, sizeof(conduit))) {
++		bootlog_psci_hvc = strncmp(conduit, "hvc", sizeof(conduit)) == 0;
++	}
++	{
++		uint64_t exec_all = 0;
++		if (PE_parse_boot_argn("apollo-exec-trace", &exec_all, sizeof(exec_all)) && exec_all == 1) {
++			bootlog_trace_all_procs = true;
++		}
++	}
++	if (size <= sizeof(struct persistent_ram_buffer) + 4096 || size > 0x4000000) {
++		return;
++	}
++
++	volatile struct persistent_ram_buffer *zone =
++	    (volatile struct persistent_ram_buffer *)ml_io_map((vm_offset_t)address, (vm_size_t)size);
++	if (zone == NULL) {
++		return;
++	}
++	bootlog_capacity = (uint32_t)(size - sizeof(struct persistent_ram_buffer));
++	zone->sig = PERSISTENT_RAM_SIG;
++	zone->start = 0;
++	zone->size = 0;
++	if (seconds != 0) {
++		bootlog_deadline = bootlog_counter() + seconds * __builtin_arm_rsr64("CNTFRQ_EL0");
++	}
++	bootlog_opened = bootlog_counter();
++	bootlog_zone = zone;
++
++	uint32_t early = bootlog_early_length;
++	if (early > BOOTLOG_EARLY_SIZE) {
++		early = BOOTLOG_EARLY_SIZE;
++	}
++	for (uint32_t i = 0; i < early; i++) {
++		bootlog_store(bootlog_early[i]);
++	}
++	kprintf("bootlog: zone 0x%llx, %u bytes, reset after %llu s\n", address, bootlog_capacity, seconds);
++	bootlog_probe_usb();
++}
+diff --git a/osfmk/arm64/bootlog.h b/osfmk/arm64/bootlog.h
+new file mode 100644
+index 0000000..8c9c224
+--- /dev/null
++++ b/osfmk/arm64/bootlog.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/*
++ * Boot log in a Linux ramoops console zone.
++ *
++ * The kernel console and kprintf are copied into a RAM region that survives a
++ * warm reset and that the phone's own Android kernel publishes afterwards as
++ * /sys/fs/pstore/console-ramoops-0. Boot arguments:
++ *
++ *   bootlog=ADDR         physical address of the ramoops console zone (required)
++ *   bootlog-size=BYTES   size of the zone, header included (default 0x200000)
++ *   bootlog-reset=SECS   reset through PSCI this many seconds after the log
++ *                        opens, whatever the kernel is doing (0: never, default)
++ *   bootlog-panic=0      stay in the panic spin instead of resetting
++ *   bootlog-psci=hvc     PSCI conduit (default smc)
++ *   bootlog-wdt=ADDR     physical address of a Qualcomm APSS watchdog the firmware armed
++ *                        (apollo: 0x17c10000). It is fed from the console and from every
++ *                        interrupt, at most once a second, so only a kernel that stops
++ *                        taking interrupts meets it. bootlog-wdt-off=1 disables it instead.
++ */
++#ifndef _ARM64_BOOTLOG_H_
++#define _ARM64_BOOTLOG_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/cdefs.h>
++
++__BEGIN_DECLS
++void bootlog_init(void);
++bool bootlog_active(void);
++void bootlog_putc(char c);
++void bootlog_poll(void);
++uint32_t bootlog_total_written(void);
++uint32_t bootlog_read_from(uint32_t *cursor, char *dst, uint32_t max_len);
++void bootlog_register_usb_poll(void (*fn)(void));
++void bootlog_panic_halt(void);
++void bootlog_reset(void) __dead2;
++/* The stage names of kern/boot_progress.h, with the seconds since the log opened. */
++void bootlog_stage(const char *stage);
++void bootlog_process(int pid, const char *name, const char *stage);
++__END_DECLS
++
++#endif /* _ARM64_BOOTLOG_H_ */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 9561134..b3df189 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,4 +1,5 @@
+ #include <kern/boot_progress.h>
++#include <arm64/bootlog.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+  *
+@@ -3029,6 +3030,7 @@ sleh_irq(arm_saved_state_t *state)
+ 
+ 
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
++	bootlog_poll();
+ 	boot_progress_irq(get_saved_state_pc(state), get_saved_state_cpsr(state), get_saved_state_sp(state));
+ 	/* per-interrupt sampling off: boots with it and the Edge matrix stalled after the data disk started (cause not isolated) */
+ 
+@@ -3094,6 +3096,7 @@ sleh_fiq(arm_saved_state_t *state)
+ #endif /* FIQ_PMI */
+ 
+ 	sleh_interrupt_handler_prologue(state, type);
++	bootlog_poll();
+ 
+ #if APPLEVIRTUALPLATFORM
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR0_EL1");
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 0db4600..cce9ab2 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -6,6 +6,7 @@ OPTIONS/debug			optional debug
+ osfmk/vm/vm_apple_protect.c	 standard
+ 
+ osfmk/arm64/hi_res_clock_map.c 	optional hi_res_clock
++osfmk/arm64/bootlog.c			standard
+ 
+ osfmk/arm/pmap/pmap.c			optional nos_arm_pmap
+ osfmk/arm/pmap/pmap_cs.c		optional nos_arm_pmap
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 3a49734..c732e67 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -1,4 +1,7 @@
+ #include <kern/boot_progress.h>
++#if __arm64__
++#include <arm64/bootlog.h>
++#endif
+ /*
+  * Copyright (c) 2000-2020 Apple, Inc. All rights reserved.
+  *
+@@ -253,6 +256,9 @@ static inline void
+ _cnputc(char c, bool poll)
+ {
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
++#if __arm64__
++	bootlog_putc(c);
++#endif
+ 	bool in_debugger = (kernel_debugger_entry_count > 0);
+ 	const uint32_t idx = get_cons_ops_index();
+ 
+diff --git a/osfmk/kern/boot_progress.h b/osfmk/kern/boot_progress.h
+index 92f70b4..ffa56b7 100644
+--- a/osfmk/kern/boot_progress.h
++++ b/osfmk/kern/boot_progress.h
+@@ -22,13 +22,24 @@ void boot_progress_exit(int, const char *, int, unsigned, uint64_t);
+ #define boot_progress_active() 0
+ #define boot_progress_bind(...) ((void)0)
+ static inline void boot_progress_putc(char c) { (void)c; }
++#if defined(__arm64__)
++/* Without the board's boot progress layer the stage names still reach the boot log (arm64/bootlog.c). */
++extern void bootlog_stage(const char *stage);
++extern void bootlog_process(int pid, const char *name, const char *stage);
++#define boot_progress_stage(s) bootlog_stage(s)
++#else
+ #define boot_progress_stage(s) ((void)0)
++#endif
+ #define boot_progress_irq(...) ((void)0)
+ #define boot_progress_poll() ((void)0)
+ #define boot_progress_user_breakpoint(...) ((void)0)
+ #define boot_progress_user_abort(...) ((void)0)
+ #define boot_progress_critical_exit(...) ((void)0)
++#if defined(__arm64__)
++#define boot_progress_process_stage(pid, name, stage) bootlog_process(pid, name, stage)
++#else
+ #define boot_progress_process_stage(...) ((void)0)
++#endif
+ #define boot_progress_exit(...) ((void)0)
+ #endif
+ #endif
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index c3b6ac2..b53a865 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1370,6 +1370,10 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++#if __arm64__
++	extern void bootlog_panic_halt(void);
++	bootlog_panic_halt();
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+index fea9411..0f03200 100644
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -58,13 +58,26 @@ PE_init_kprintf_config(void)
+ // Do this early, so other code can depend on whether kprintf is enabled.
+ STARTUP(TUNABLES, STARTUP_RANK_LAST, PE_init_kprintf_config);
+ 
++#if __arm64__
++extern void bootlog_putc(char c);
++#else
++#define bootlog_putc(c) ((void)(c))
++#endif
++
++static void
++bootlog_serial_putc(char c)
++{
++	bootlog_putc(c);
++	serial_putc_crlf(c);
++}
++
+ __startup_func
+ static void
+ PE_init_kprintf(void)
+ {
+ 	if (boot_progress_active()) { PE_kputc = boot_progress_putc; return; }
+ 	if (serial_init()) {
+-		PE_kputc = serial_putc_crlf;
++		PE_kputc = bootlog_serial_putc;
+ 	} else {
+ 		/**
+ 		 * If serial failed to initialize then fall back to using the console,

@@ -1,0 +1,59 @@
+# Reference clones (fetched locally, never committed)
+/refs/
+.venv-uefi/
+
+# Local overrides and secrets
+/local.toml
+/unixnu.local.toml
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.der
+*.mobileprovision
+.env
+.env.*
+secrets/
+*.secret
+
+# Apple / Qualcomm / device firmware, images, binaries, and backups
+*.ipsw
+*.dmg
+*.macho
+*.macho.*
+*.img
+*.bin
+*.fw
+*.tlv
+*.mbn
+*.mdt
+*.elf
+*.dtb
+*.dtbo
+*.fd
+*.fv
+*.trustcache
+*.im4p
+*.shsh
+*.shsh2
+/firmware/
+/backup/
+/proprietary/
+/seed/
+/scripts/policies/**/*.bin
+
+# Build outputs and caches
+/build/
+/out/
+/.cache/
+/.upstream-git/
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.bak-*
+.DS_Store
+
+# Generated firmware-derived sources (do not redistribute)
+/device/package/GpuFirmware*.c
