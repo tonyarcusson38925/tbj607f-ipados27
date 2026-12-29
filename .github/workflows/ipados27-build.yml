@@ -231,8 +231,21 @@ jobs:
         if: inputs.steps != 'check-only'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          WORK: ${{ steps.check.outputs.work }}
         run: |
-          ./unixnu build kernel --os "$UNIXNU_CI_OS"
+          ./unixnu build kernel --skip-prelink --os "$UNIXNU_CI_OS"
+          echo "== Building RELEASE fileset comparison reference =="
+          (
+            cd "$WORK/tree"
+            export PATH="$(brew --prefix llvm)/bin:$PATH"
+            export XNU_KERNEL_CHAINED_FIXUPS=1
+            export UNIXNU_IOS_VERSION=27.0
+            export UNIXNU_XNU_DARWIN=25.5.0
+            export UNIXNU_XNU_VERSION=12377.121.6
+            python3 scripts/build-fileset-release-reference.py --tree . --lto
+          )
+          echo "== Running prelink =="
+          ./unixnu build prelink --os "$UNIXNU_CI_OS"
 
       - name: Strip PAC, align subtype, reseal corecrypto
         id: nopac
@@ -354,10 +367,44 @@ jobs:
             if [ -d "$DEVELOPER_DIR" ]; then xcodebuild -version; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Encrypt and upload TB-J607F kernel bundle
+        if: inputs.steps != 'check-only' && steps.nopac.outcome == 'success'
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+        run: |
+          PUB="device/.github/ci-pub.pem"
+          [ -f "$PUB" ] || { echo "Missing $PUB"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/enc"
+          STAGE="$RUNNER_TEMP/enc-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "$WORK/kernel/kernel.macho" "$STAGE/kernel.macho"
+          cp "$WORK/kernel/kernel.nopac.json" "$STAGE/kernel.nopac.json"
+          if [ -f "$RUNNER_TEMP/adt/tbj607f.adt" ]; then
+            cp "$RUNNER_TEMP/adt/tbj607f.adt" "$STAGE/tbj607f.adt"
+          fi
+          tar -C "$STAGE" -cf "$RUNNER_TEMP/enc-bundle.tar" .
+          openssl rand 32 > "$RUNNER_TEMP/aes.key"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/enc-bundle.tar" \
+            -out "$RUNNER_TEMP/enc/tbj607f-kernel-24A446.tar.enc" \
+            -pass "file:$RUNNER_TEMP/aes.key"
+          openssl pkeyutl -encrypt -pubin -inkey "$PUB" \
+            -in "$RUNNER_TEMP/aes.key" -out "$RUNNER_TEMP/enc/aes.key.enc"
+          rm -rf "$STAGE" "$RUNNER_TEMP/enc-bundle.tar" "$RUNNER_TEMP/aes.key"
+          ls -lh "$RUNNER_TEMP/enc/"
+
+      - name: Upload encrypted kernel bundle
+        if: inputs.steps != 'check-only' && steps.nopac.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tbj607f-kernel-24A446-enc-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/enc/*
+          retention-days: 3
+
       - name: Remove proprietary inputs and outputs
         if: always()
         run: |
           rm -rf out/ipsw out/feeds device/.cache/firmware out/*/tree/.cache/firmware \
                  out/*/payload/data-skip-setup-* out/*/*/*/tree/.cache/firmware \
                  out/*/*/*/payload/data-skip-setup-* out/*/*/*/kernel/kernel.macho*
-          rm -rf "$RUNNER_TEMP/trustcache" "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr" "$RUNNER_TEMP/adt" "$RUNNER_TEMP/tbj607f-isa-test"
+          rm -rf "$RUNNER_TEMP/trustcache" "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr" "$RUNNER_TEMP/adt" "$RUNNER_TEMP/tbj607f-isa-test" "$RUNNER_TEMP/enc"
