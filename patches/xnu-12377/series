@@ -21,3 +21,6 @@ apollo/apollo-debug-ack.patch
 
 # Additive SM7225 (Cortex-A77 / Cortex-A55) ISA compatibility & FPSR/counter fixes:
 tbj607f-a77-isa-compat.patch
+
+# Required by XnuPrelink 24A446 reviewed_sites (4 KiB stack alignment + _unixnu_kernel_stack_shift):
+tbj607f-kernel-stack-shift.patch
