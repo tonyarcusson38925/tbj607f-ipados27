@@ -175,6 +175,7 @@ def build_tbj607f_adt(
     data_ramdisk: bool = False,
     persistent_data: bool = False,
     trust_cache: bool = False,
+    root_policies: bool = False,
     gpu_addon: bool = False,
     random_seed: bytes | None = None,
     text_fixups: tuple[str, ...] = (),
@@ -254,6 +255,8 @@ def build_tbj607f_adt(
         mmap_props.append(("PackedRAMDisk" if packed_data_ramdisk else "RAMDisk", bytes(16)))
     if trust_cache:
         mmap_props.append(("TrustCache", bytes(16)))
+    if root_policies:
+        mmap_props.append(("RootPolicies", bytes(16)))
     if gpu_addon:
         mmap_props.append(("GpuAddon", bytes(16)))
 
@@ -525,6 +528,7 @@ def main() -> int:
     ap.add_argument("--data-ramdisk", action="store_true")
     ap.add_argument("--persistent-data", action="store_true")
     ap.add_argument("--trust-cache", action="store_true")
+    ap.add_argument("--root-policies", action="store_true")
     ap.add_argument("--gpu-addon", action="store_true")
     ap.add_argument("--text-fixup", action="append", default=[])
     args = ap.parse_args()
@@ -548,6 +552,7 @@ def main() -> int:
         data_ramdisk=args.data_ramdisk,
         persistent_data=args.persistent_data,
         trust_cache=args.trust_cache,
+        root_policies=args.root_policies,
         gpu_addon=args.gpu_addon,
         text_fixups=tuple(args.text_fixup),
     )
