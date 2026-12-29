@@ -92,3 +92,22 @@ STUB void native_gpu_probe(void) {}
 STUB uint64_t vm_outside_first_phys;
 STUB uint64_t vm_outside_last_phys;
 STUB uint64_t *vm_outside_valid;
+
+/* Remaining optional diagnostic/hook symbols referenced by BootLog.c, BootUiTraceProbe.c,
+ * NativeRamBlock.cpp, NativeKeyStoreEvents.cpp, and T970Display27.cpp when full board extras are off. */
+STUB volatile uint32_t armcpu_core_entries[8], armcpu_core_last_id[8], armcpu_core_phase[8];
+STUB volatile uint32_t qcom_usb_diag_failed, qcom_usb_diag_phase;
+STUB void (*sheng_pmu_fixup)(void);
+STUB void (*sheng_sb_wait_hook)(unsigned, uint64_t, unsigned, int, uint32_t);
+STUB void (*sheng_user_exit_hook)(int, int, uint32_t, uint64_t, const char *, const char *);
+STUB void (*sheng_user_fault_hook)(int, const int64_t *, unsigned);
+STUB long ml_static_mfree_prepare(void);
+STUB long ml_static_mfree_prepare(void) { return 0; }
+STUB int native_ufs_store_readv(void);
+STUB int native_ufs_store_readv(void) { return 0; }
+STUB void native_aks_call_detail(void);
+STUB void native_aks_call_detail(void) {}
+STUB int native_aks_per_user_not_found(void);
+STUB int native_aks_per_user_not_found(void) { return 0; }
+STUB int native_aks_soft_screen_lock(void);
+STUB int native_aks_soft_screen_lock(void) { return 0; }
