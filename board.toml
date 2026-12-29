@@ -15,8 +15,8 @@ description = "Lenovo XiaoXin Pad Plus 2021 (TB-J607F, SM7225/lagoon, Adreno 619
 kit = "tbj607f"
 
 [components]
-# UFS host component TBD in Stage 2 (evaluate ShengUfs vs Tb128fuUfs/NativeUfs for SM7225).
-include = ["ArmDTPlatform", "ArmCpu", "RamBlock", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot"]
+# SM7225 UFS host uses ShengUfs adapted with SM6350/SM7225 GCC offsets (native-ufs-stream=0x80).
+include = ["ArmDTPlatform", "ArmCpu", "ShengUfs", "RamBlock", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot"]
 
 [kernel]
 defconfig = "tbj607f_ipados27_defconfig"
@@ -38,9 +38,11 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "component:ShengUfs",
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "build-link-stubs.py",
+  "build-tbj607f-gop-27.py",
 ]
 
 [os_overrides."ipados-27.0.1-24A446"]
@@ -88,6 +90,7 @@ BUILDID_STRING = "tbj607f-stage0"
 volume = "UNIXNU-TBJ"
 size_mib = 72
 loader = "firmware"
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 title = "UniXNU TB-J607F"
 # Physical DRAM span 0x80000000..0x200000000 (6 GiB). Usable sum excluding hole 0x0_bcc00000..0x0_c0000000 is 0x17cc00000.
 dram_size = "0x180000000"
@@ -101,6 +104,9 @@ kernel_args = [
   "sched_preemption_disable_debug_mode=0",
   "timeouts_are_fatal=0",
   "smp=1",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "native-ufs-stream=0x80",
   "qcom-usb-debug=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-pm=1",
@@ -120,8 +126,8 @@ text_fixups = []
 tool = "scripts/make-tbj607f-adt.py"
 # From sm7225-lenovo-tb-j607f.dts qcom,msm-id = <0x1b2 0x10000 0x1cb 0x10000> (TBD: verify live FDT value).
 chip_id = "0x1b2"
-# Conservative 256 MiB initial window for Stage 1/2 bring-up (fits below 0x0_bcc00000 hole).
-owned_memory_size = "0x10000000"
+# 2 GiB contiguous window for Stage 2 userspace (fits inside UEFI's 3.86 GiB block at 0x109000000..0x200000000).
+owned_memory_size = "0x80000000"
 # From UniXNU profiles/os/ipados-27.0.1-24A446/profile.toml.
 root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
 # Passed only via --unique-chip-id / UNIXNU_UNIQUE_CHIP_ID from ignored local.toml.

@@ -233,6 +233,13 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           WORK: ${{ steps.check.outputs.work }}
         run: |
+          echo "== Fetching original KernelCache for NativeLegacyDisplay ABI verification =="
+          ./unixnu ipsw fetch KernelCache --os "$UNIXNU_CI_OS"
+          echo "== Overlaying TB-J607F Stage 2 SM7225 ShengUfs driver =="
+          if [ -d device/drivers/ShengUfs ]; then
+            rm -rf drivers/ShengUfs
+            cp -a device/drivers/ShengUfs drivers/ShengUfs
+          fi
           ./unixnu build kernel --skip-prelink --os "$UNIXNU_CI_OS"
           echo "== Building RELEASE fileset comparison reference =="
           (
@@ -405,6 +412,9 @@ jobs:
           cp "$WORK/kernel/kernel.nopac.json" "$STAGE/kernel.nopac.json"
           if [ -f "$RUNNER_TEMP/adt/tbj607f.adt" ]; then
             cp "$RUNNER_TEMP/adt/tbj607f.adt" "$STAGE/tbj607f.adt"
+          fi
+          if [ -f "$WORK/tree/build/sheng-source-storage/root-policies.bin" ]; then
+            cp "$WORK/tree/build/sheng-source-storage/root-policies.bin" "$STAGE/root-policies.bin"
           fi
           tar -C "$STAGE" -cf "$RUNNER_TEMP/enc-bundle.tar" .
           openssl rand 32 > "$RUNNER_TEMP/aes.key"

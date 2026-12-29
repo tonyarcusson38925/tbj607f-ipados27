@@ -26,9 +26,9 @@ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 # Replace with your own Data volume UUID locally in Stage 3; never commit real device IDs.
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
 
-# Display (Stage 1-3: simple framebuffer @ 0xa0000000) & USB early debug log
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/link-stubs/libLinkStubs.a"
+# Display (Stage 2: NativeLegacyDisplay over simple framebuffer @ 0xa0000000) & USB early debug log
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a -Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
 # QcomXnuUsbDebug is omitted until the driver submodule is vendored.
 CONFIG_XNU_QCOM_USB_DEBUG=n
 CONFIG_XNU_ARM_DT_PLATFORM=y

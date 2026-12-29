@@ -73,7 +73,7 @@ DEFAULT_COMPAT_CLASS = "J820AP"
 DEFAULT_BOARD_ID = 12
 DEFAULT_CHIP_ID = 33090               # 0x8142
 DEFAULT_ROOT_UUID = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
-DEFAULT_OWNED_MEM = 0x1000_0000       # 256 MiB initial bring-up window (fits below hole)
+DEFAULT_OWNED_MEM = 0x8000_0000       # 256 MiB initial bring-up window (fits below hole)
 
 
 def adt_node(name: str, properties=(), children=()) -> bytes:
