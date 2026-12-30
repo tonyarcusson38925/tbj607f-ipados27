@@ -25,5 +25,13 @@ tbj607f-a77-isa-compat.patch
 # Required by XnuPrelink 24A446 reviewed_sites (4 KiB stack alignment + _unixnu_kernel_stack_shift):
 tbj607f-kernel-stack-shift.patch
 
-# Stage 2 runtime: start ShengUfs/SourceStorage after vfsinit() + Darwin 26 posix_spawnattr/lockdown_mode/mwli_page_size/IOUserClient2022 fixes:
+# Stage 2 runtime: start ShengUfs/SourceStorage after vfsinit() + Darwin 26 posix_spawnattr/lockdown_mode/mwli_page_size/IOUserClient2022 + sheng_boot_watchdog_policy fixes:
 tbj607f-stage2-runtime.patch
+
+# Run #24 minimal userspace bring-up stack (from UniXNU-gts7xlwifi-ipados27):
+t970-union-ro-create.patch
+apollo/apollo-bindfs-authorized.patch
+t970-bindfs-nested-authorized.patch
+t970-crash-where.patch
+apollo/apollo-lsd-jetsam.patch
+t970-no-system-sleep.patch

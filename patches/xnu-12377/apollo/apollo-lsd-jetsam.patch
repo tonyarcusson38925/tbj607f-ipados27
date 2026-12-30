@@ -1,0 +1,39 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -7232,6 +7232,7 @@
+ 	pid_t aPid = 0;
+ 	proc_t p = PROC_NULL, next_p = PROC_NULL;
+ 	bool new_snapshot = false, killed = false, freed_mem = false;
++	bool lsd_raised = false;
+ 	unsigned int i = 0;
+ 	uint32_t aPid_ep;
+ 	os_reason_t jetsam_reason = OS_REASON_NULL;
+@@ -7267,7 +7268,16 @@
+ 		}
+ 
+ 		footprint_in_bytes = get_task_phys_footprint(proc_task(p));
+-		memlimit_in_bytes  = (((uint64_t)p->p_memstat_memlimit) * 1024ULL * 1024ULL);   /* convert MB to bytes */
++		int32_t eff_limit = p->p_memstat_memlimit;
++		if (!strcmp(p->p_name, "lsd") && eff_limit > 0 && eff_limit < 512) {
++			static bool logged;
++			if (!logged && footprint_in_bytes > ((uint64_t)eff_limit << 20)) {
++				logged = true;
++				lsd_raised = true;
++			}
++			eff_limit = 512;
++		}
++		memlimit_in_bytes  = (((uint64_t)eff_limit) * 1024ULL * 1024ULL);   /* convert MB to bytes */
+ 		skip = (footprint_in_bytes <= memlimit_in_bytes);
+ 
+ #if CONFIG_FREEZE
+@@ -7346,6 +7356,10 @@
+ 	proc_list_unlock();
+ 
+ exit:
++	if (lsd_raised) {
++		extern void bootlog_stage(const char *);
++		bootlog_stage("Apollo jetsam: raising lsd soft hiwat floor to 512 MiB");
++	}
+ 	os_reason_free(jetsam_reason);
+ 
+ 	if (!killed) {

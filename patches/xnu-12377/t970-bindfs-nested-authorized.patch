@@ -1,0 +1,21 @@
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -671,6 +671,17 @@
+ 			error = 0;
+ 		}
+ 	}
++	/* gts7xlwifi: the SystemOS view is a bindfs over the root union's bindfs; ask the view below, which ends at the volume itself. */
++	if (error && (vfs_flags(mp) & MNT_RDONLY) && strcmp(vfs_statfs(mp)->f_fstypename, "bindfs") == 0) {
++		error = VNOP_IOCTL(lvp, ap->a_command, ap->a_data, ap->a_fflag, ap->a_context);
++	}
++	if (error) {
++		static int told;
++		if (told < 8) {
++			told++;
++			printf("bindfs: %s on %s not authorized (%d)\n", vfs_statfs(mp)->f_fstypename, vfs_statfs(mp)->f_mntonname, error);
++		}
++	}
+ 	vnode_put(lvp);
+ 	return error;
+ }

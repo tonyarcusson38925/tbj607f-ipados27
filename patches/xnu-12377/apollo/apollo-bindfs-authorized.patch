@@ -1,0 +1,46 @@
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -646,6 +646,35 @@
+ 	return error;
+ }
+ 
++/* apollo: AMFI asks a program's volume whether it is sealed and authorized (0x80104118; 0 is yes) before it honours a launch
++ * constraint. Without an answer here, programs of the SystemOS image seen through a bindfs were killed. The answer is yes for the
++ * read-only volumes whose every block the kernel authenticates; anything else gets the ENOTSUP it always got. */
++#define APOLLO_VOLUME_IS_AUTHORIZED 0x80104118UL
++
++static int
++bindfs_ioctl(struct vnop_ioctl_args * ap)
++{
++	extern int native_sm8250_ufs_authenticates_root(dev_t);
++	extern int native_sm8250_ufs_authenticates_systemos(dev_t);
++	vnode_t lvp = BINDVPTOLOWERVP(ap->a_vp), device;
++	int error = ENOTSUP;
++
++	if ((ap->a_command & 0xffffffffUL) != APOLLO_VOLUME_IS_AUTHORIZED || vnode_getwithref(lvp) != 0) {
++		return ENOTSUP;
++	}
++	mount_t mp = vnode_mount(lvp);
++	if ((vfs_flags(mp) & MNT_RDONLY) && strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0 && (device = vfs_devvp(mp)) != NULLVP) {
++		dev_t dev = vnode_specrdev(device);
++
++		vnode_put(device);
++		if (native_sm8250_ufs_authenticates_root(dev) || native_sm8250_ufs_authenticates_systemos(dev)) {
++			error = 0;
++		}
++	}
++	vnode_put(lvp);
++	return error;
++}
++
+ /*
+  * Global vfs data structures
+  */
+@@ -668,6 +697,7 @@
+ 	{.opve_op = &vnop_pagein_desc, .opve_impl = (vop_t)bindfs_pagein},        /* pagein */
+ 	{.opve_op = &vnop_read_desc, .opve_impl = (vop_t)bindfs_read},            /* read */
+ 	{.opve_op = &vnop_listxattr_desc, .opve_impl = (vop_t)bindfs_listxattr},  /* listxattr */
++	{.opve_op = &vnop_ioctl_desc, .opve_impl = (vop_t)bindfs_ioctl},          /* ioctl */
+ 	{.opve_op = NULL, .opve_impl = NULL},
+ };
+ 
