@@ -40,3 +40,8 @@ t970-no-system-sleep.patch
 apollo/apollo-signature-once.patch
 apollo/apollo-signature-storage.patch
 tbj607f-exit-trace.patch
+
+# Run #27: unencrypted Data class-D xattr emulation + bindfs_vget (fsgetpath) + hw.pagesize sandbox read:
+t970-owner-dataprotect.patch
+t970-bindfs-vget.patch
+t970-hw-pagesize-sysctl.patch

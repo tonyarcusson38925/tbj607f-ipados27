@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1648,6 +1648,44 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1648,6 +1648,48 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -21,10 +21,14 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +			    !strcmp(nm, "lockdownd") || !strcmp(nm, "suggestd") ||
 +			    !strcmp(nm, "assistantd") || !strcmp(nm, "PurpleBuddy") ||
 +			    !strcmp(nm, "Setup") || !strcmp(nm, "PosterBoard") ||
-+			    !strcmp(nm, "AccessibilityUIServer"));
++			    !strcmp(nm, "AccessibilityUIServer") || !strcmp(nm, "containermanagerd") ||
++			    !strcmp(nm, "containermanagerd_system") || !strcmp(nm, "keybagd") ||
++			    !strcmp(nm, "trustd") || !strcmp(nm, "cfprefsd") ||
++			    !strcmp(nm, "installd") || !strcmp(nm, "accountsd") ||
++			    !strcmp(nm, "ScreenTimeAgent"));
 +			if (key) {
 +				static unsigned logged;
-+				if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 120) {
++				if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 200) {
 +					extern void bootlog_stage(const char *);
 +					char line[224];
 +					const char *desc = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;

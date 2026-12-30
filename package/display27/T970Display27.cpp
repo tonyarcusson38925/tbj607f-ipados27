@@ -288,7 +288,13 @@ extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_t970_direct[11];
 extern "C" void native_legacy_display_late_probe(void) {
     native_keystore_probe();
-    printf("T970 key store: stage %u status 0x%x\n",native_keyevents_stage,native_keyevents_status);
+    {
+        char ks_line[64];
+        snprintf(ks_line, sizeof(ks_line), "T970 key store: stage %u status 0x%x",
+                 native_keyevents_stage, native_keyevents_status);
+        printf("%s\n", ks_line);
+        bootlog_stage(ks_line);
+    }
     unsigned verbose=0,usb=0;char v[2];
     verbose=PE_parse_boot_argn("-v",v,sizeof(v));
     if(!verbose && PE_parse_boot_argn("qcom-usb-debug",&usb,sizeof(usb)) && usb==1){

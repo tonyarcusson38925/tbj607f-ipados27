@@ -12,6 +12,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
+extern "C" void bootlog_stage(const char *stage) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -66,7 +67,13 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
         memcpy(out, data->getBytesNoCopy(), n);
     }
     OSSafeReleaseNULL(chosen);
-    printf("AKS device id %s (%u bytes)\n", n ? "from /chosen/unique-chip-id" : "MISSING", (unsigned)n);
+    {
+        char aks_line[80];
+        snprintf(aks_line, sizeof(aks_line), "AKS device id %s (%u bytes)",
+                 n ? "from /chosen/unique-chip-id" : "MISSING", (unsigned)n);
+        printf("%s\n", aks_line);
+        if (&bootlog_stage) bootlog_stage(aks_line);
+    }
     return n;
 }
 static void aks_publish(void) {
@@ -104,9 +111,13 @@ void native_aks_call(uint32_t selector, int32_t result) {
      * the same as "the queries completed". The component's acceptance is that the required state
      * queries complete, so record the calls in the kernel log too: the first few to show the
      * order, then every sixteenth to stay readable. */
-    if (native_aks_calls <= 8 || (native_aks_calls % 64) == 0)
-        printf("AKS opens=%u calls=%u sel=%u rc=%d\n",
-               native_aks_opens, native_aks_calls, selector, (int)result);
+    if (native_aks_calls <= 8 || (native_aks_calls % 64) == 0) {
+        char aks_line[96];
+        snprintf(aks_line, sizeof(aks_line), "AKS opens=%u calls=%u sel=%u rc=%d",
+                 native_aks_opens, native_aks_calls, selector, (int)result);
+        printf("%s\n", aks_line);
+        if (&bootlog_stage) bootlog_stage(aks_line);
+    }
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
