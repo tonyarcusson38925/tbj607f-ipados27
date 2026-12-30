@@ -45,3 +45,6 @@ tbj607f-exit-trace.patch
 t970-owner-dataprotect.patch
 t970-bindfs-vget.patch
 t970-hw-pagesize-sysctl.patch
+
+# Run #28: opt-in fsync/F_FULLFSYNC/F_BARRIERFSYNC error tracer (tbj-fsync-trace=1):
+tbj607f-fsync-trace.patch

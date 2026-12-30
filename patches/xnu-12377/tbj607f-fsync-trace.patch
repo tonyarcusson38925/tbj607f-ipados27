@@ -1,0 +1,74 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9119,6 +9119,29 @@ fsync_common(proc_t p, struct fsync_args *uap, int flags)
+ 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
+ 
+ 	error = VNOP_FSYNC(vp, flags, ctx);
++	if (error != 0) {
++		static int trace_arg = -1;
++		if (__improbable(trace_arg == -1)) {
++			int val = 0;
++			trace_arg = (PE_parse_boot_argn("tbj-fsync-trace", &val, sizeof(val)) && val == 1) ? 1 : 0;
++		}
++		if (trace_arg == 1) {
++			static unsigned logged;
++			if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
++				extern void bootlog_stage(const char *);
++				char path[160] = {0};
++				char line[256];
++				int plen = (int)sizeof(path);
++				if (vn_getpath(vp, path, &plen) != 0) {
++					path[0] = '?';
++					path[1] = '\0';
++				}
++				snprintf(line, sizeof(line), "tbj fsync err=%d proc=%.24s flags=%d path=%.140s",
++				    error, p ? p->p_name : "?", flags, path);
++				bootlog_stage(line);
++			}
++		}
++	}
+ 
+ #if NAMEDRSRCFORK
+ 	/* Sync resource fork shadow file if necessary. */
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -106,6 +106,7 @@
+ #include <sys/pipe.h>
+ #include <sys/spawn.h>
+ #include <sys/cprotect.h>
++#include <pexpert/pexpert.h>
+ #include <sys/ubc_internal.h>
+ 
+ #include <kern/kern_types.h>
+@@ -4021,6 +4022,29 @@
+ 				error = VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, &context);
+ 			}
+ 
++			if (error != 0 && (cmd == F_FULLFSYNC || cmd == F_BARRIERFSYNC)) {
++				static int trace_arg = -1;
++				if (__improbable(trace_arg == -1)) {
++					int val = 0;
++					trace_arg = (PE_parse_boot_argn("tbj-fsync-trace", &val, sizeof(val)) && val == 1) ? 1 : 0;
++				}
++				if (trace_arg == 1) {
++					static unsigned logged;
++					if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) {
++						extern void bootlog_stage(const char *);
++						char path[160] = {0};
++						char line[256];
++						int plen = (int)sizeof(path);
++						if (vn_getpath(vp, path, &plen) != 0) {
++							path[0] = '?';
++							path[1] = '\0';
++						}
++						snprintf(line, sizeof(line), "tbj fcntl sync cmd=%lu err=%d proc=%.24s path=%.140s",
++						    (unsigned long)cmd, error, p ? p->p_name : "?", path);
++						bootlog_stage(line);
++					}
++				}
++			}
+ 			(void)vnode_put(vp);
+ 		}
+ 		break;
