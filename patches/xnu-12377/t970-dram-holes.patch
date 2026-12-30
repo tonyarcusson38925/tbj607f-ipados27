@@ -113,24 +113,17 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 index 8bebebb..c46992a 100644
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
-@@ -1859,6 +1859,9 @@ static ppnum_t delay_above_pnum = PPNUM_MAX;
-  */
- #define VM_DELAY_PAGE_CHUNK ((1024 * 1024 * 1024) / PAGE_SIZE)
- 
-+/* gts7xlwifi: pages of a /chosen/t970-dram-holes range (osfmk/arm/pmap/pmap.c), kept in vm_pages but never freed. */
-+extern bool t970_pmap_page_in_hole(ppnum_t pn);
-+
- /*
-  * Get and initialize the next delayed page.
-  */
-@@ -2769,6 +2772,11 @@ pmap_startup(
+@@ -2769,6 +2769,14 @@ pmap_startup(
  
  		++vm_pages_count;
  		vm_page_init(vm_page_get(i), phys_page);
-+		if (t970_pmap_page_in_hole(phys_page)) {
-+			/* gts7xlwifi: in vm_pages, never freed (the release loop below skips vmp_error pages). */
-+			vm_page_get(i)->vmp_error = TRUE;
-+			continue;
++		{
++			extern bool t970_pmap_page_in_hole(ppnum_t pn);
++			if (t970_pmap_page_in_hole(phys_page)) {
++				/* gts7xlwifi: in vm_pages, never freed (the release loop below skips vmp_error pages). */
++				vm_page_get(i)->vmp_error = TRUE;
++				continue;
++			}
 +		}
  		if (fillval) {
  			fillPage(phys_page, fillval);
