@@ -1,0 +1,357 @@
+name: TB-J607F Data seed build (iPadOS 27.0.1 24A446)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: Upstream UniXNU commit or ref (UniXNU/UniXNU; pinned to audited 8d507ac)
+        required: true
+        default: 8d507acef18c003e276199af3a72edecf27fa881
+      os:
+        description: OS profile under UniXNU profiles/os/
+        required: true
+        default: ipados-27.0.1-24A446
+      build:
+        description: iPadOS build string passed to make-data-seed.py --build
+        required: true
+        default: 24A446
+      gib:
+        description: Logical APFS Data container size in GiB (3..1024; DBRDISK1 stays sparse)
+        required: true
+        default: "4"
+      skip_setup:
+        description: Mark Setup (PurpleBuddy) as completed in the Data seed
+        type: boolean
+        default: true
+      ipsw_url:
+        description: Optional IPSW URL override (empty uses UniXNU OS profile URL)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tbj607f-data-seed-${{ github.ref }}-${{ inputs.build }}-${{ inputs.gib }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  seed:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      UNIXNU_CI_OS: ${{ inputs.os }}
+      SEED_BUILD: ${{ inputs.build }}
+      SEED_GIB: ${{ inputs.gib }}
+      SEED_SKIP_SETUP: ${{ inputs.skip_setup }}
+    steps:
+      - name: Check out UniXNU (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize DarwinBoot submodule (packed_ramdisk.py)
+        run: |
+          git submodule update --init --depth 1 drivers/DarwinBoot
+          test -f drivers/DarwinBoot/Test/packed_ramdisk.py
+          echo "unixnu_commit=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "darwinboot_commit=$(git -C drivers/DarwinBoot rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Validate inputs and mask optional URL
+        run: |
+          ipsw_url=$(jq -r '.inputs.ipsw_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$ipsw_url" ]; then echo "::add-mask::$ipsw_url"; fi
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$SEED_GIB" =~ ^[0-9]+$ ]] || fail "gib must be an integer in 3..1024"
+          [ "$SEED_GIB" -ge 3 ] && [ "$SEED_GIB" -le 1024 ] || fail "gib must be in 3..1024"
+          [ -f "profiles/os/${UNIXNU_CI_OS}/profile.toml" ] || fail "missing profiles/os/${UNIXNU_CI_OS}/profile.toml"
+          [ -f scripts/make-data-seed.py ] || fail "missing scripts/make-data-seed.py"
+          [ -f scripts/seed-data-grow.py ] || fail "missing scripts/seed-data-grow.py"
+          python3 - <<'PY'
+          import os, pathlib
+          t = pathlib.Path("scripts/make-data-seed.py").read_text()
+          for key in ("CAEnableFramebufferCompression=False", "CAEnableIOSurfaceCompression=False", "CAEnableDeepFramebuffer=False"):
+              assert key in t, f"make-data-seed.py missing {key}"
+          print("Verified make-data-seed.py CA compression flags and CLI.")
+          PY
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+      - name: Install ipsw tool
+        run: |
+          brew install blacktop/tap/ipsw
+          sw_vers
+          uname -m
+          which ipsw /usr/bin/aea hdiutil diskutil
+
+      - name: Extract and decrypt iPadOS OS disk image via range requests
+        id: os_image
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipsw-cache"
+          python3 - <<'PY'
+          import json, os, pathlib, sys, tomllib
+          from types import SimpleNamespace
+
+          sys.path.insert(0, "scripts")
+          from unixnu.ipsw import Ipsw
+          from unixnu.util import sha256_file
+
+          profile_path = pathlib.Path("profiles/os") / os.environ["UNIXNU_CI_OS"] / "profile.toml"
+          profile = tomllib.loads(profile_path.read_text())
+          event_inputs = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("inputs", {})
+          override_url = (event_inputs.get("ipsw_url") or "").strip()
+
+          if profile["ipsw"]["build"] != os.environ["SEED_BUILD"]:
+              raise SystemExit(
+                  f"build input ({os.environ['SEED_BUILD']}) != profile build ({profile['ipsw']['build']})"
+              )
+
+          ctx = SimpleNamespace(
+              board=profile,
+              out_root=pathlib.Path(os.environ["RUNNER_TEMP"]) / "ipsw-cache",
+              option_text=lambda key, env_key: override_url if key == "ipsw" and override_url else "",
+          )
+          source = Ipsw(ctx)
+          aea_name = pathlib.Path(source.member("OS")).name
+          print(f"OS member: {source.member('OS')} ({aea_name})")
+          os_dmg = source.disk_image("OS")
+          expected = profile.get("root", {}).get("os_image_sha256")
+          actual = sha256_file(os_dmg)
+          if expected and actual != expected:
+              os_dmg.unlink(missing_ok=True)
+              raise SystemExit(f"OS.dmg sha256 mismatch: expected {expected}, got {actual}")
+          print(f"OS.dmg verified: {os_dmg} ({os_dmg.stat().st_size} bytes, sha256={actual})")
+
+          # Free encrypted archive space before mounting and creating the Data seed.
+          aea_path = source.cache / aea_name
+          if aea_path.is_file() and aea_path != os_dmg:
+              aea_path.unlink()
+              print(f"Removed encrypted archive {aea_path.name}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"os_dmg={os_dmg}\n")
+              out.write(f"os_image_sha256={actual}\n")
+          PY
+          df -h "$RUNNER_TEMP"
+
+      - name: Mount OS.dmg read-only, build Data seed, and write seed.json
+        id: build_seed
+        env:
+          OS_DMG: ${{ steps.os_image.outputs.os_dmg }}
+          OS_IMAGE_SHA256: ${{ steps.os_image.outputs.os_image_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/seed-out"
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, struct, subprocess, sys, uuid
+
+          os_dmg = pathlib.Path(os.environ["OS_DMG"])
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "seed-out"
+          seed_path = out_dir / "data.dbr"
+          report_path = out_dir / "seed.json"
+          mount_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "os-mount"
+          mount_dir.mkdir(parents=True, exist_ok=True)
+
+          gib = int(os.environ["SEED_GIB"])
+          build = os.environ["SEED_BUILD"]
+          skip_setup = os.environ["SEED_SKIP_SETUP"] == "true"
+
+          attached = plistlib.loads(subprocess.check_output([
+              "hdiutil", "attach", "-readonly", "-nobrowse", "-noverify", "-nomount", "-plist", str(os_dmg)
+          ]))
+          device = attached["system-entities"][0]["dev-entry"]
+          volume = next(
+              (e.get("dev-entry") for e in attached.get("system-entities", [])
+               if e.get("potentially-mountable") and e.get("dev-entry")),
+              None,
+          )
+          if not volume:
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+              raise SystemExit(f"No mountable APFS volume found in {os_dmg}")
+
+          try:
+              subprocess.run(
+                  ["diskutil", "mount", "readOnly", "-mountPoint", str(mount_dir), volume],
+                  check=True,
+              )
+              if not (mount_dir / "sbin/launchd").is_file() or not (mount_dir / "private/var").is_dir():
+                  raise SystemExit(f"Mounted volume at {mount_dir} is not an IPSW OS volume")
+
+              cmd = [
+                  sys.executable,
+                  "scripts/make-data-seed.py",
+                  str(mount_dir),
+                  str(seed_path),
+                  "--gib", str(gib),
+                  "--build", build,
+              ]
+              if skip_setup:
+                  cmd.append("--skip-setup")
+              print("Running:", " ".join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          finally:
+              subprocess.run(["diskutil", "unmount", str(mount_dir), "force"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.run(["hdiutil", "detach", device, "-force"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+          sys.path.insert(0, "drivers/DarwinBoot/Test")
+          import packed_ramdisk
+
+          metadata, header = packed_ramdisk.inspect(seed_path)
+          logical, extents = packed_ramdisk.regions(seed_path.read_bytes())
+
+          if header[32:36] != b"NXSB":
+              raise SystemExit("data.dbr does not start with an APFS NXSB container superblock")
+          container_uuid = str(uuid.UUID(bytes=header[72:88])).upper()
+          block_size = int.from_bytes(header[36:40], "little")
+          block_count = int.from_bytes(header[40:48], "little")
+          container_bytes = block_size * block_count
+
+          volume_uuids = set()
+          saw_fb_comp = False
+          saw_iosurf_comp = False
+          saw_setup_done = False
+          for _, data in extents:
+              raw_bytes = bytes(data)
+              if b"CAEnableFramebufferCompression" in raw_bytes:
+                  saw_fb_comp = True
+              if b"CAEnableIOSurfaceCompression" in raw_bytes:
+                  saw_iosurf_comp = True
+              if b"SetupDone" in raw_bytes:
+                  saw_setup_done = True
+              for at in range(0, len(data), 4096):
+                  blk = data[at : at + 4096]
+                  if blk[32:36] == b"APSB":
+                      volume_uuids.add(str(uuid.UUID(bytes=bytes(blk[240:256]))).upper())
+
+          if len(volume_uuids) != 1:
+              raise SystemExit(f"Expected exactly 1 APFS VolumeUUID in data.dbr, found: {sorted(volume_uuids)}")
+          volume_uuid = volume_uuids.pop()
+          if not (saw_fb_comp and saw_iosurf_comp):
+              raise SystemExit("Missing CA compression preference keys inside data.dbr")
+          if skip_setup and not saw_setup_done:
+              raise SystemExit("Missing PurpleBuddy SetupDone preference key inside data.dbr")
+
+          # Budget checks anchored to measured TB-J607F run21-live18 sizes & MemoryMapLib.c (128 MiB Ramdisk).
+          mib = 1024 * 1024
+          ramdisk_region = 0x0800_0000
+          uefi_fd_bytes = 11_534_464
+          bootimg_overhead = 4096 + 24576
+          payload_files = 95_944_704 + 15_120 + 88_308 + 1_152
+          fat_overhead = 2 * mib
+          packed_bytes = metadata["encoded_bytes"]
+
+          max_current_100 = 100 * mib - payload_files - fat_overhead
+          max_128_combined = ramdisk_region - uefi_fd_bytes - bootimg_overhead - payload_files - fat_overhead
+          max_128_ramdisk = ramdisk_region - payload_files - fat_overhead
+
+          fits_100 = packed_bytes <= max_current_100
+          fits_128_combined = packed_bytes <= max_128_combined
+          fits_128_ramdisk = packed_bytes <= max_128_ramdisk
+
+          seed_report = {
+              "volume_uuid": volume_uuid,
+              "container_uuid": container_uuid,
+              "logical_bytes": logical,
+              "logical_gib": gib,
+              "container_bytes": container_bytes,
+              "packed_bytes": packed_bytes,
+              "packed_mib": round(packed_bytes / mib, 3),
+              "packed_sha256": metadata["encoded_sha256"],
+              "logical_seed_identity": metadata["sha256"],
+              "extent_count": len(extents),
+              "build": build,
+              "os_profile": os.environ["UNIXNU_CI_OS"],
+              "os_image_sha256": os.environ["OS_IMAGE_SHA256"],
+              "skip_setup": skip_setup,
+              "ca_framebuffer_compression_disabled": True,
+              "ca_iosurface_compression_disabled": True,
+              "unixnu_commit": os.environ["unixnu_commit"],
+              "darwinboot_commit": os.environ["darwinboot_commit"],
+              "budget": {
+                  "ramdisk_region_bytes": ramdisk_region,
+                  "baseline_uefi_fd_bytes": uefi_fd_bytes,
+                  "baseline_payload_files_bytes": payload_files,
+                  "fat_overhead_estimate_bytes": fat_overhead,
+                  "max_seed_current_100mib_fat_bytes": max_current_100,
+                  "max_seed_128mib_combined_bytes": max_128_combined,
+                  "max_seed_128mib_ramdisk_bytes": max_128_ramdisk,
+                  "fits_current_100mib_fat": fits_100,
+                  "fits_128mib_combined": fits_128_combined,
+                  "fits_128mib_ramdisk": fits_128_ramdisk,
+                  "recommended_backend": "ramblock" if fits_128_ramdisk else "t970-ufs-data=1 ufsrw=1",
+              },
+          }
+          report_path.write_text(json.dumps(seed_report, indent=2) + "\n")
+          print(json.dumps(seed_report, indent=2))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"volume_uuid={volume_uuid}\n")
+              out.write(f"packed_bytes={packed_bytes}\n")
+              out.write(f"packed_mib={seed_report['packed_mib']}\n")
+              out.write(f"fits_100={fits_100}\n")
+              out.write(f"fits_128_combined={fits_128_combined}\n")
+              out.write(f"fits_128_ramdisk={fits_128_ramdisk}\n")
+              out.write(f"backend={seed_report['budget']['recommended_backend']}\n")
+          PY
+          ls -lh "$RUNNER_TEMP/seed-out/"
+
+      - name: Upload Data seed artifact (7 days)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tbj607f-data-seed-${{ inputs.build }}-${{ inputs.gib }}g-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/seed-out/data.dbr
+            ${{ runner.temp }}/seed-out/seed.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Job summary
+        if: always()
+        env:
+          VOL_UUID: ${{ steps.build_seed.outputs.volume_uuid }}
+          PACKED_BYTES: ${{ steps.build_seed.outputs.packed_bytes }}
+          PACKED_MIB: ${{ steps.build_seed.outputs.packed_mib }}
+          FITS_100: ${{ steps.build_seed.outputs.fits_100 }}
+          FITS_128C: ${{ steps.build_seed.outputs.fits_128_combined }}
+          FITS_128R: ${{ steps.build_seed.outputs.fits_128_ramdisk }}
+          BACKEND: ${{ steps.build_seed.outputs.backend }}
+        run: |
+          {
+            echo "## TB-J607F Data seed (\`${UNIXNU_CI_OS}\`, \`${SEED_BUILD}\`, \`${SEED_GIB} GiB\`, skip_setup=\`${SEED_SKIP_SETUP}\`)"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| \`VolumeUUID\` | \`${VOL_UUID:-unknown}\` |"
+            echo "| \`data.dbr\` size | ${PACKED_BYTES:-unknown} B (${PACKED_MIB:-?} MiB) |"
+            echo "| Fits 100 MiB FAT32 | ${FITS_100:-unknown} |"
+            echo "| Fits 128 MiB combined | ${FITS_128C:-unknown} |"
+            echo "| Fits 128 MiB Ramdisk | ${FITS_128R:-unknown} |"
+            echo "| Recommended backend | \`${BACKEND:-unknown}\` |"
+            echo
+            echo "Backup: if \`data.dbr\` exceeds the 128 MiB RAMDisk budget, unpack \`DBRDISK1\` to raw APFS and place it after \`SHNGROOT\` on \`userdata\` with \`t970-ufs-data=1 ufsrw=1\`."
+            echo "Nothing is committed to git; artifact retention is 7 days."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up proprietary disk images and temporary seed
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/os-mount" ]; then
+            diskutil unmount "$RUNNER_TEMP/os-mount" force >/dev/null 2>&1 || true
+          fi
+          rm -rf "$RUNNER_TEMP/ipsw-cache" "$RUNNER_TEMP/os-mount" "$RUNNER_TEMP/seed-out" out/ipsw

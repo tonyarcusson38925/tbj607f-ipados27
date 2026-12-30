@@ -22,13 +22,13 @@ index e8db5d8..ff69efd 100644
  		patch_low_glo();
 diff --git a/osfmk/arm64/bootlog.c b/osfmk/arm64/bootlog.c
 new file mode 100644
-index 0000000..379faa9
+index 0000000..1111111
 --- /dev/null
 +++ b/osfmk/arm64/bootlog.c
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,907 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
-+ * Boot log in a Linux ramoops console zone; see bootlog.h.
++ * Boot log in a Linux ramoops console zone with live framebuffer mirror; see bootlog.h.
 + *
 + * The zone layout is Linux's struct persistent_ram_buffer (fs/pstore/ram_core.c)
 + * without ECC: a signature, the write position, the number of valid bytes and
@@ -50,6 +50,17 @@ index 0000000..379faa9
 +#define BOOTLOG_EARLY_SIZE      0x4000u
 +#define PSCI_SYSTEM_RESET       0x84000009u
 +
++/* Color constants (XRGB8888 / ARGB8888) for the framebuffer console. */
++#define BOOTLOG_FB_BG           0x00000000u
++#define BOOTLOG_FB_FG_DEFAULT   0x00ffffffu
++#define BOOTLOG_FB_FG_PANIC     0x00ff5555u
++#define BOOTLOG_FB_MAX_BYTES    0x04000000ULL   /* 64 MiB sanity cap */
++#define BOOTLOG_FB_GLYPH_W      8u
++#define BOOTLOG_FB_GLYPH_H      16u
++
++/* ISO 8x16 LSB-first bitmap font compiled into osfmk/console/video_console.c. */
++extern unsigned char iso_font[256 * 16];
++
 +struct persistent_ram_buffer {
 +	uint32_t sig;
 +	uint32_t start;
@@ -66,6 +77,24 @@ index 0000000..379faa9
 +static bool bootlog_panic_reset = true;
 +static bool bootlog_psci_hvc;
 +static bool bootlog_trace_all_procs;
++static bool bootlog_args_parsed;
++
++/* Live framebuffer console state (optional; mirrors bootlog & panic text to screen). */
++static volatile uint32_t *bootlog_fb_base;
++static uint32_t bootlog_fb_width;
++static uint32_t bootlog_fb_height;
++static uint32_t bootlog_fb_stride;
++static uint32_t bootlog_fb_cols;
++static uint32_t bootlog_fb_rows;
++static uint32_t bootlog_fb_col;
++static uint32_t bootlog_fb_row;
++static uint32_t bootlog_fb_scale = 1u;
++static uint32_t bootlog_fb_fg = BOOTLOG_FB_FG_DEFAULT;
++static bool bootlog_fb_enabled = true;
++static bool bootlog_fb_initialized;
++static volatile uint32_t bootlog_fb_lock;
++static volatile uint32_t bootlog_in_panic;
++static volatile int32_t bootlog_consdebug_depth;
 +
 +/* Qualcomm APSS watchdog (Linux drivers/watchdog/qcom-wdt.c): counter reset and enable registers. */
 +#define APSS_WDT_RST            0x04
@@ -75,7 +104,7 @@ index 0000000..379faa9
 +static uint64_t bootlog_second;                 /* counter ticks in a second */
 +static uint64_t bootlog_opened;                 /* counter value when the log opened */
 +
-+/* What is printed before the zone is mapped. */
++/* What is printed before the zone or framebuffer is mapped. */
 +static char bootlog_early[BOOTLOG_EARLY_SIZE];
 +static volatile uint32_t bootlog_early_length;
 +
@@ -85,10 +114,274 @@ index 0000000..379faa9
 +	return __builtin_arm_rsr64("CNTVCT_EL0");
 +}
 +
++static void
++bootlog_parse_common_args(void)
++{
++	uint64_t fb_on = 1, fb_scale = 1, on_panic = 1, exec_all = 0;
++
++	if (bootlog_args_parsed) {
++		return;
++	}
++	bootlog_args_parsed = true;
++	bootlog_second = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (PE_parse_boot_argn("bootlog-fb", &fb_on, sizeof(fb_on))) {
++		bootlog_fb_enabled = (fb_on != 0);
++	}
++	if (PE_parse_boot_argn("bootlog-fb-scale", &fb_scale, sizeof(fb_scale))) {
++		if (fb_scale >= 2) {
++			bootlog_fb_scale = 2u;
++		} else {
++			bootlog_fb_scale = 1u;
++		}
++	}
++	if (PE_parse_boot_argn("bootlog-panic", &on_panic, sizeof(on_panic))) {
++		bootlog_panic_reset = (on_panic != 0);
++	}
++	if (PE_parse_boot_argn("apollo-exec-trace", &exec_all, sizeof(exec_all)) && exec_all == 1) {
++		bootlog_trace_all_procs = true;
++	}
++}
++
 +bool
 +bootlog_active(void)
 +{
 +	return bootlog_zone != NULL;
++}
++
++bool
++bootlog_fb_active(void)
++{
++	return bootlog_fb_base != NULL && (bootlog_fb_enabled || bootlog_in_panic != 0u);
++}
++
++static void
++bootlog_fb_clear_locked(void)
++{
++	volatile uint32_t *base = bootlog_fb_base;
++	if (base == NULL || bootlog_fb_height == 0u || bootlog_fb_stride == 0u) {
++		return;
++	}
++	uint64_t total_bytes = (uint64_t)bootlog_fb_height * (uint64_t)bootlog_fb_stride;
++	if ((((uintptr_t)base) & 7u) == 0u) {
++		volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)base;
++		size_t words = (size_t)(total_bytes / sizeof(uint64_t));
++		for (size_t i = 0; i < words; i++) {
++			p64[i] = 0ULL;
++		}
++		volatile uint8_t *tail = (volatile uint8_t *)(p64 + words);
++		size_t rem = (size_t)(total_bytes % sizeof(uint64_t));
++		for (size_t i = 0; i < rem; i++) {
++			tail[i] = 0u;
++		}
++	} else {
++		volatile uint8_t *p8 = (volatile uint8_t *)(uintptr_t)base;
++		for (size_t i = 0; i < (size_t)total_bytes; i++) {
++			p8[i] = 0u;
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	bootlog_fb_col = 0u;
++	bootlog_fb_row = 0u;
++}
++
++static void
++bootlog_fb_draw_glyph_locked(uint32_t col, uint32_t row, unsigned char ch, uint32_t fg)
++{
++	uint32_t scale = bootlog_fb_scale;
++	uint32_t px = col * BOOTLOG_FB_GLYPH_W * scale;
++	uint32_t py = row * BOOTLOG_FB_GLYPH_H * scale;
++	uint32_t stride = bootlog_fb_stride;
++	uintptr_t fb_addr = (uintptr_t)bootlog_fb_base;
++	const unsigned char *glyph = iso_font + ((uint32_t)ch * BOOTLOG_FB_GLYPH_H);
++
++	if (px + BOOTLOG_FB_GLYPH_W * scale > bootlog_fb_width ||
++	    py + BOOTLOG_FB_GLYPH_H * scale > bootlog_fb_height) {
++		return;
++	}
++	for (uint32_t gy = 0; gy < BOOTLOG_FB_GLYPH_H; gy++) {
++		unsigned char bits = glyph[gy];
++		for (uint32_t sy = 0; sy < scale; sy++) {
++			volatile uint32_t *dst = (volatile uint32_t *)(fb_addr +
++			    (uint64_t)(py + gy * scale + sy) * (uint64_t)stride +
++			    (uint64_t)px * 4ULL);
++			for (uint32_t gx = 0; gx < BOOTLOG_FB_GLYPH_W; gx++) {
++				/* iso_font is LSB-first (bit 0 is leftmost pixel; see vc_render_char). */
++				uint32_t color = (bits & (1u << gx)) ? fg : BOOTLOG_FB_BG;
++				for (uint32_t sx = 0; sx < scale; sx++) {
++					dst[gx * scale + sx] = color;
++				}
++			}
++		}
++	}
++}
++
++static void
++bootlog_fb_newline_locked(void)
++{
++	bootlog_fb_col = 0u;
++	bootlog_fb_row++;
++	if (bootlog_fb_row >= bootlog_fb_rows) {
++		bootlog_fb_clear_locked();
++	}
++}
++
++static void
++bootlog_fb_putc_locked(char c)
++{
++	if (c == '\r') {
++		return;
++	}
++	if (c == '\n') {
++		bootlog_fb_newline_locked();
++		__asm__ volatile ("dsb ishst" ::: "memory");
++		return;
++	}
++	if (c == '\t') {
++		uint32_t next_col = (bootlog_fb_col + 8u) & ~7u;
++		if (next_col >= bootlog_fb_cols) {
++			bootlog_fb_newline_locked();
++		} else {
++			bootlog_fb_col = next_col;
++		}
++		return;
++	}
++	unsigned char uc = (unsigned char)c;
++	if (uc < 0x20u || uc > 0x7eu) {
++		uc = (unsigned char)' ';
++	}
++	bootlog_fb_draw_glyph_locked(bootlog_fb_col, bootlog_fb_row, uc, bootlog_fb_fg);
++	bootlog_fb_col++;
++	if (bootlog_fb_col >= bootlog_fb_cols) {
++		bootlog_fb_newline_locked();
++	}
++}
++
++static void
++bootlog_fb_putc(char c)
++{
++	if (!bootlog_fb_active() || bootlog_fb_cols == 0u || bootlog_fb_rows == 0u) {
++		return;
++	}
++	uint32_t limit = (bootlog_in_panic != 0u) ? 100000u : 10000000u;
++	bool locked = false;
++	for (uint32_t i = 0; i < limit; i++) {
++		if (OSCompareAndSwap(0u, 1u, (volatile UInt32 *)&bootlog_fb_lock)) {
++			locked = true;
++			break;
++		}
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	if (!locked && bootlog_in_panic == 0u) {
++		return;
++	}
++	bootlog_fb_putc_locked(c);
++	if (locked) {
++		__asm__ volatile ("dmb ish" ::: "memory");
++		bootlog_fb_lock = 0u;
++	}
++}
++
++void
++bootlog_fb_bind(uintptr_t base, unsigned width, unsigned height, unsigned rowbytes, unsigned depth)
++{
++	if (base == 0u || width < BOOTLOG_FB_GLYPH_W || height < BOOTLOG_FB_GLYPH_H ||
++	    width > 8192u || height > 8192u || rowbytes > 65536u ||
++	    rowbytes < width * 4u || (depth != 32u && depth != 30u)) {
++		return;
++	}
++	bootlog_parse_common_args();
++	uint32_t scale = bootlog_fb_scale;
++	uint32_t cols = width / (BOOTLOG_FB_GLYPH_W * scale);
++	uint32_t rows = height / (BOOTLOG_FB_GLYPH_H * scale);
++	if (cols == 0u || rows == 0u) {
++		return;
++	}
++	if (bootlog_opened == 0u) {
++		bootlog_opened = bootlog_counter();
++	}
++
++	bool locked = false;
++	for (uint32_t i = 0; i < 10000000u; i++) {
++		if (OSCompareAndSwap(0u, 1u, (volatile UInt32 *)&bootlog_fb_lock)) {
++			locked = true;
++			break;
++		}
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	bootlog_fb_base = (volatile uint32_t *)base;
++	bootlog_fb_width = width;
++	bootlog_fb_height = height;
++	bootlog_fb_stride = rowbytes;
++	bootlog_fb_cols = cols;
++	bootlog_fb_rows = rows;
++	if (!bootlog_fb_initialized) {
++		bootlog_fb_initialized = true;
++		if (bootlog_fb_enabled) {
++			bootlog_fb_clear_locked();
++			uint32_t early = bootlog_early_length;
++			if (early > BOOTLOG_EARLY_SIZE) {
++				early = BOOTLOG_EARLY_SIZE;
++			}
++			for (uint32_t i = 0; i < early; i++) {
++				bootlog_fb_putc_locked(bootlog_early[i]);
++			}
++			__asm__ volatile ("dsb ishst" ::: "memory");
++		}
++	} else {
++		if (bootlog_fb_col >= cols) {
++			bootlog_fb_col = 0u;
++		}
++		if (bootlog_fb_row >= rows) {
++			bootlog_fb_clear_locked();
++		}
++	}
++	if (locked) {
++		__asm__ volatile ("dmb ish" ::: "memory");
++		bootlog_fb_lock = 0u;
++	}
++}
++
++static void
++bootlog_fb_init_from_pe(void)
++{
++	if (bootlog_fb_base != NULL || !bootlog_fb_enabled) {
++		return;
++	}
++	uintptr_t raw_base = PE_state.video.v_baseAddr;
++	uint64_t width = PE_state.video.v_width;
++	uint64_t height = PE_state.video.v_height;
++	uint64_t rowbytes = PE_state.video.v_rowBytes;
++	uint64_t depth = PE_state.video.v_depth;
++	uint64_t offset = PE_state.video.v_offset;
++	uint64_t length = PE_state.video.v_length;
++
++	if (raw_base == 0u || width < BOOTLOG_FB_GLYPH_W || height < BOOTLOG_FB_GLYPH_H ||
++	    width > 8192u || height > 8192u || rowbytes > 65536u ||
++	    rowbytes < width * 4u || (depth != 32u && depth != 30u)) {
++		return;
++	}
++	uint64_t active_bytes = height * rowbytes;
++	uint64_t fb_len = (length != 0u) ? length : active_bytes;
++	if (fb_len < active_bytes || offset > BOOTLOG_FB_MAX_BYTES) {
++		return;
++	}
++	uint64_t map_size = (offset + fb_len + 4095ULL) & ~4095ULL;
++	if (map_size < offset + active_bytes || map_size > BOOTLOG_FB_MAX_BYTES) {
++		return;
++	}
++
++	uintptr_t virt = 0u;
++	if ((raw_base & 1UL) == 0UL && raw_base >= 0xffff000000000000UL) {
++		virt = raw_base + (uintptr_t)offset;
++	} else {
++		vm_offset_t phys = (vm_offset_t)(raw_base & ~3UL);
++		vm_offset_t mapped = ml_io_map_wcomb(phys, (vm_size_t)map_size);
++		if (mapped == 0u) {
++			return;
++		}
++		virt = (uintptr_t)mapped + (uintptr_t)offset;
++	}
++	bootlog_fb_bind(virt, (unsigned)width, (unsigned)height, (unsigned)rowbytes, (unsigned)depth);
 +}
 +
 +void
@@ -112,7 +405,7 @@ index 0000000..379faa9
 +{
 +	volatile struct persistent_ram_buffer *zone = bootlog_zone;
 +	OSIncrementAtomic((volatile SInt32 *)&bootlog_inflight);
-+	uint32_t position = OSIncrementAtomic((volatile SInt32 *)&bootlog_position);
++	uint32_t position = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&bootlog_position);
 +
 +	zone->data[position % bootlog_capacity] = (uint8_t)c;
 +	/*
@@ -169,34 +462,57 @@ index 0000000..379faa9
 +	bootlog_usb_poll_fn = fn;
 +}
 +
-+void
-+bootlog_putc(char c)
++static void
++bootlog_putc_raw(char c)
 +{
 +	if (c == '\r') {
 +		return;
 +	}
 +	if (bootlog_zone == NULL) {
-+		uint32_t at = OSIncrementAtomic((volatile SInt32 *)&bootlog_early_length);
++		uint32_t at = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&bootlog_early_length);
 +		if (at < BOOTLOG_EARLY_SIZE) {
 +			bootlog_early[at] = c;
 +		}
-+		if (c == '\n') {
-+			bootlog_poll();
-+		}
-+		return;
++	} else {
++		bootlog_store(c);
 +	}
-+	bootlog_store(c);
++	bootlog_fb_putc(c);
 +	if (c == '\n') {
 +		bootlog_poll();
 +	}
 +}
 +
 +void
++bootlog_putc(char c)
++{
++	if (bootlog_consdebug_depth != 0) {
++		return;
++	}
++	bootlog_putc_raw(c);
++}
++
++bool
++bootlog_consdebug_enter(char c)
++{
++	OSIncrementAtomic((volatile SInt32 *)&bootlog_consdebug_depth);
++	bootlog_putc_raw(c);
++	return true;
++}
++
++void
++bootlog_consdebug_exit(void)
++{
++	OSDecrementAtomic((volatile SInt32 *)&bootlog_consdebug_depth);
++}
++
++void
 +bootlog_poll(void)
 +{
-+	void (*usb_poll)(void) = bootlog_usb_poll_fn;
-+	if (usb_poll != NULL) {
-+		usb_poll();
++	if (bootlog_in_panic == 0u) {
++		void (*usb_poll)(void) = bootlog_usb_poll_fn;
++		if (usb_poll != NULL) {
++			usb_poll();
++		}
 +	}
 +	if (bootlog_wdt != NULL) {
 +		uint64_t now = bootlog_counter();
@@ -212,7 +528,10 @@ index 0000000..379faa9
 +
 +		bootlog_deadline = 0;
 +		for (unsigned i = 0; i < sizeof(text) - 1; i++) {
-+			bootlog_store(text[i]);
++			if (bootlog_zone != NULL) {
++				bootlog_store(text[i]);
++			}
++			bootlog_fb_putc(text[i]);
 +		}
 +		bootlog_reset();
 +	}
@@ -222,7 +541,7 @@ index 0000000..379faa9
 +bootlog_text(const char *text)
 +{
 +	while (*text) {
-+		bootlog_putc(*text++);
++		bootlog_putc_raw(*text++);
 +	}
 +}
 +
@@ -243,63 +562,104 @@ index 0000000..379faa9
 +static void
 +bootlog_stamp(void)
 +{
-+	uint64_t ticks = bootlog_counter() - bootlog_opened, second = bootlog_second ? bootlog_second : 1;
++	uint64_t ticks = bootlog_counter() - bootlog_opened;
++	uint64_t second = bootlog_second ? bootlog_second : 1;
 +
-+	bootlog_putc('[');
++	bootlog_putc_raw('[');
 +	bootlog_number(ticks / second, 1);
-+	bootlog_putc('.');
++	bootlog_putc_raw('.');
 +	bootlog_number(ticks % second * 1000 / second, 3);
 +	bootlog_text("] ");
++}
++
++static bool
++bootlog_contains(const char *haystack, const char *needle)
++{
++	if (haystack == NULL || needle == NULL || needle[0] == '\0') {
++		return false;
++	}
++	for (const char *h = haystack; *h != '\0'; h++) {
++		const char *a = h;
++		const char *b = needle;
++		while (*a != '\0' && *b != '\0' && *a == *b) {
++			a++;
++			b++;
++		}
++		if (*b == '\0') {
++			return true;
++		}
++	}
++	return false;
 +}
 +
 +void
 +bootlog_stage(const char *stage)
 +{
-+	if (bootlog_zone == NULL) {
++	if (stage == NULL || (bootlog_zone == NULL && !bootlog_fb_active())) {
 +		return;
 +	}
 +	bootlog_stamp();
 +	bootlog_text(stage);
 +	if (stage[0] == 0 || stage[strlen(stage) - 1] != '\n') {
-+		bootlog_putc('\n');
++		bootlog_putc_raw('\n');
 +	}
 +}
 +
 +void
 +bootlog_process(int pid, const char *name, const char *stage)
 +{
-+	if (bootlog_zone == NULL) {
++	if (bootlog_zone == NULL && !bootlog_fb_active()) {
 +		return;
 +	}
-+	if (!bootlog_trace_all_procs && pid > 32 && (!stage || strcmp(stage, "exec process signature REFUSED") != 0)) {
-+		bool key_proc = name && (
-+			strcmp(name, "SpringBoard") == 0 ||
-+			strcmp(name, "backboardd") == 0 ||
-+			strcmp(name, "lsd") == 0 ||
-+			strcmp(name, "securityd") == 0 ||
-+			strcmp(name, "mobileactivationd") == 0 ||
-+			strcmp(name, "lockdownd") == 0 ||
-+			strcmp(name, "PurpleBuddy") == 0 ||
-+			strcmp(name, "Setup") == 0 ||
-+			strcmp(name, "PosterBoard") == 0 ||
-+			strcmp(name, "AccessibilityUIServer") == 0);
-+		if (!key_proc || !stage || strcmp(stage, "exec thread signature returned") != 0) {
++	const char *pname = name ? name : "?";
++	const char *pstage = stage ? stage : "";
++	if (!bootlog_trace_all_procs && pid > 32 && !bootlog_contains(pstage, "REFUSED")) {
++		bool key_proc = (
++			strcmp(pname, "launchd") == 0 ||
++			strcmp(pname, "tzinit") == 0 ||
++			strcmp(pname, "SpringBoard") == 0 ||
++			strcmp(pname, "backboardd") == 0 ||
++			strcmp(pname, "lsd") == 0 ||
++			strcmp(pname, "securityd") == 0 ||
++			strcmp(pname, "mobileactivationd") == 0 ||
++			strcmp(pname, "lockdownd") == 0 ||
++			strcmp(pname, "PurpleBuddy") == 0 ||
++			strcmp(pname, "Setup") == 0 ||
++			strcmp(pname, "PosterBoard") == 0 ||
++			strcmp(pname, "AccessibilityUIServer") == 0);
++		if (!key_proc) {
 +			return;
 +		}
 +	}
 +	bootlog_stamp();
-+	bootlog_text(name);
-+	bootlog_putc('[');
++	bootlog_putc_raw('[');
 +	bootlog_number((uint64_t)(pid < 0 ? 0 : pid), 1);
 +	bootlog_text("] ");
-+	bootlog_text(stage);
-+	bootlog_putc('\n');
++	bootlog_text(pname);
++	bootlog_text(": ");
++	bootlog_text(pstage);
++	bootlog_putc_raw('\n');
++}
++
++void
++bootlog_panic_enter(void)
++{
++	bool first = OSCompareAndSwap(0u, 1u, (volatile UInt32 *)&bootlog_in_panic);
++	if (!first) {
++		return;
++	}
++	bootlog_fb_fg = BOOTLOG_FB_FG_PANIC;
++	bootlog_text("\n=== KERNEL PANIC ===\n");
++	bootlog_fb_fg = BOOTLOG_FB_FG_DEFAULT;
 +}
 +
 +void
 +bootlog_panic_halt(void)
 +{
-+	if (bootlog_zone == NULL || !bootlog_panic_reset) {
++	if ((bootlog_zone == NULL && bootlog_fb_base == NULL) || !bootlog_panic_reset) {
++		return;
++	}
++	if (bootlog_zone == NULL) {
 +		return;
 +	}
 +	/* Leave the panic text on the screen for a moment, then give the phone back to its own system. */
@@ -318,7 +678,7 @@ index 0000000..379faa9
 +	bootlog_text(name);
 +	bootlog_text("=0x");
 +	for (int shift = 28; shift >= 0; shift -= 4) {
-+		bootlog_putc(hex[(value >> shift) & 0xf]);
++		bootlog_putc_raw(hex[(value >> shift) & 0xf]);
 +	}
 +}
 +
@@ -355,7 +715,7 @@ index 0000000..379faa9
 +	bootlog_usb_register(" idr0", idr0);
 +	bootlog_usb_register(" idr1", idr1);
 +	bootlog_usb_register(" idr2", idr2);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +
 +	uint32_t matches = 0;
 +	for (uint32_t idx = 0; idx < count; idx++) {
@@ -400,7 +760,7 @@ index 0000000..379faa9
 +			bootlog_usb_register(" ttbr0_lo", ttbr0_lo);
 +			bootlog_usb_register(" ttbr0_hi", ttbr0_hi);
 +		}
-+		bootlog_putc('\n');
++		bootlog_putc_raw('\n');
 +	}
 +	if (matches == 0) {
 +		bootlog_stage("Apollo USB sid0: no valid SMR match for stream 0");
@@ -438,13 +798,13 @@ index 0000000..379faa9
 +	bootlog_usb_register(" mock", mock);
 +	bootlog_usb_register(" config", config);
 +	bootlog_usb_register(" aggre", aggre);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +	bootlog_stamp();
 +	bootlog_usb_register("Apollo USB bcr: usb30", gcc[0x000 / 4]);
 +	bootlog_usb_register(" qusb2", qusb2_bcr);
 +	bootlog_usb_register(" ahb_bcr", ahb_bcr);
 +	bootlog_usb_register(" ahb_cbcr", ahb_cbcr);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +
 +	bootlog_probe_smmu_sid0();
 +
@@ -466,7 +826,7 @@ index 0000000..379faa9
 +	bootlog_usb_register(" ghw1", core[0x144 / 4]);
 +	bootlog_usb_register(" ghw2", core[0x148 / 4]);
 +	bootlog_usb_register(" ghw3", core[0x14c / 4]);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +	if ((id >> 16) != 0x5533 && (id >> 16) != 0x3331) {
 +		return;
 +	}
@@ -476,7 +836,7 @@ index 0000000..379faa9
 +	bootlog_usb_register(" ss", scratch[0x830 / 4]);
 +	bootlog_usb_register(" pwr_stat", scratch[0x838 / 4]);
 +	bootlog_usb_register(" eud", eud != NULL ? eud[0] : 0xffffffffu);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +
 +	bootlog_stamp();
 +	bootlog_usb_register("Apollo USB probe: session", scratch[0x810 / 4]);
@@ -489,7 +849,7 @@ index 0000000..379faa9
 +	bootlog_usb_register(" devten", core[0x708 / 4]);
 +	bootlog_usb_register(" dsts", core[0x70c / 4]);
 +	bootlog_usb_register(" dalepena", core[0x720 / 4]);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +
 +	bootlog_stamp();
 +	bootlog_usb_register("Apollo USB evnt: lo", core[0x400 / 4]);
@@ -498,7 +858,7 @@ index 0000000..379faa9
 +	bootlog_usb_register(" cnt", core[0x40c / 4]);
 +	bootlog_usb_register(" gtx0", core[0x300 / 4]);
 +	bootlog_usb_register(" grx0", core[0x380 / 4]);
-+	bootlog_putc('\n');
++	bootlog_putc_raw('\n');
 +
 +	if (qusb2_bcr == 0u && ahb_bcr == 0u) {
 +		volatile uint32_t *hsphy = (volatile uint32_t *)ml_io_map(0x088e3000, 0x1000);
@@ -511,7 +871,7 @@ index 0000000..379faa9
 +			bootlog_usb_register(" cmn2", hsphy[0x5c / 4]);
 +			bootlog_usb_register(" cmn3", hsphy[0x60 / 4]);
 +			bootlog_usb_register(" cmn4", hsphy[0x64 / 4]);
-+			bootlog_putc('\n');
++			bootlog_putc_raw('\n');
 +		}
 +	}
 +}
@@ -519,10 +879,11 @@ index 0000000..379faa9
 +void
 +bootlog_init(void)
 +{
-+	uint64_t address = 0, size = BOOTLOG_DEFAULT_SIZE, seconds = 0, on_panic = 1, wdt = 0, wdt_off = 0;
++	uint64_t address = 0, size = BOOTLOG_DEFAULT_SIZE, seconds = 0, wdt = 0, wdt_off = 0;
 +	char conduit[8] = "";
 +
-+	bootlog_second = __builtin_arm_rsr64("CNTFRQ_EL0");
++	bootlog_parse_common_args();
++	bootlog_fb_init_from_pe();
 +	if (bootlog_wdt == NULL && PE_parse_boot_argn("bootlog-wdt", &wdt, sizeof(wdt)) && wdt != 0) {
 +		volatile uint32_t *registers = (volatile uint32_t *)ml_io_map((vm_offset_t)wdt, 0x1000);
 +
@@ -540,17 +901,8 @@ index 0000000..379faa9
 +	}
 +	(void)PE_parse_boot_argn("bootlog-size", &size, sizeof(size));
 +	(void)PE_parse_boot_argn("bootlog-reset", &seconds, sizeof(seconds));
-+	if (PE_parse_boot_argn("bootlog-panic", &on_panic, sizeof(on_panic))) {
-+		bootlog_panic_reset = on_panic != 0;
-+	}
 +	if (PE_parse_boot_argn("bootlog-psci", conduit, sizeof(conduit))) {
 +		bootlog_psci_hvc = strncmp(conduit, "hvc", sizeof(conduit)) == 0;
-+	}
-+	{
-+		uint64_t exec_all = 0;
-+		if (PE_parse_boot_argn("apollo-exec-trace", &exec_all, sizeof(exec_all)) && exec_all == 1) {
-+			bootlog_trace_all_procs = true;
-+		}
 +	}
 +	if (size <= sizeof(struct persistent_ram_buffer) + 4096 || size > 0x4000000) {
 +		return;
@@ -583,24 +935,27 @@ index 0000000..379faa9
 +}
 diff --git a/osfmk/arm64/bootlog.h b/osfmk/arm64/bootlog.h
 new file mode 100644
-index 0000000..8c9c224
+index 0000000..1111111
 --- /dev/null
 +++ b/osfmk/arm64/bootlog.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,50 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
-+ * Boot log in a Linux ramoops console zone.
++ * Boot log in a Linux ramoops console zone with live framebuffer console mirror.
 + *
 + * The kernel console and kprintf are copied into a RAM region that survives a
 + * warm reset and that the phone's own Android kernel publishes afterwards as
-+ * /sys/fs/pstore/console-ramoops-0. Boot arguments:
++ * /sys/fs/pstore/console-ramoops-0, and (when a 32/30-bpp framebuffer is bound)
++ * rendered directly on screen with a full black clear on row wrap. Boot arguments:
 + *
-+ *   bootlog=ADDR         physical address of the ramoops console zone (required)
++ *   bootlog=ADDR         physical address of the ramoops console zone (required for ramoops)
 + *   bootlog-size=BYTES   size of the zone, header included (default 0x200000)
 + *   bootlog-reset=SECS   reset through PSCI this many seconds after the log
 + *                        opens, whatever the kernel is doing (0: never, default)
 + *   bootlog-panic=0      stay in the panic spin instead of resetting
 + *   bootlog-psci=hvc     PSCI conduit (default smc)
++ *   bootlog-fb=0         disable live framebuffer console rendering (default 1)
++ *   bootlog-fb-scale=N   glyph scale factor, 1 or 2 (default 1)
 + *   bootlog-wdt=ADDR     physical address of a Qualcomm APSS watchdog the firmware armed
 + *                        (apollo: 0x17c10000). It is fed from the console and from every
 + *                        interrupt, at most once a second, so only a kernel that stops
@@ -616,11 +971,16 @@ index 0000000..8c9c224
 +__BEGIN_DECLS
 +void bootlog_init(void);
 +bool bootlog_active(void);
++void bootlog_fb_bind(uintptr_t base, unsigned width, unsigned height, unsigned rowbytes, unsigned depth);
++bool bootlog_fb_active(void);
 +void bootlog_putc(char c);
++bool bootlog_consdebug_enter(char c);
++void bootlog_consdebug_exit(void);
 +void bootlog_poll(void);
 +uint32_t bootlog_total_written(void);
 +uint32_t bootlog_read_from(uint32_t *cursor, char *dst, uint32_t max_len);
 +void bootlog_register_usb_poll(void (*fn)(void));
++void bootlog_panic_enter(void);
 +void bootlog_panic_halt(void);
 +void bootlog_reset(void) __dead2;
 +/* The stage names of kern/boot_progress.h, with the seconds since the log opened. */
@@ -689,6 +1049,49 @@ index 3a49734..c732e67 100644
  	bool in_debugger = (kernel_debugger_entry_count > 0);
  	const uint32_t idx = get_cons_ops_index();
  
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1,4 +1,7 @@
+ #include <kern/boot_progress.h>
++#if __arm64__
++#include <arm64/bootlog.h>
++#endif
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -1232,6 +1235,9 @@
+ vcputc_options(char c, __unused bool poll)
+ {
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
++#if __arm64__
++	if (bootlog_fb_active()) { return; }
++#endif
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
+@@ -2900,6 +2906,10 @@
+ 
+ 		boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
+ 		    vinfo.v_rowbytes, vinfo.v_depth);
++#if __arm64__
++		bootlog_fb_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
++		    vinfo.v_rowbytes, vinfo.v_depth);
++#endif
+ 
+ 		// If we changed the virtual address, remove the old mapping
+ 		if (newVideoVirt != 0) {
+@@ -3057,6 +3067,10 @@
+ 	/* Console initialization/acquisition may clear the existing mapping. */
+ 	boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
+ 	    vinfo.v_rowbytes, vinfo.v_depth);
++#if __arm64__
++	bootlog_fb_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
++	    vinfo.v_rowbytes, vinfo.v_depth);
++#endif
+ }
+ 
+ void vcattach(void); /* XXX gcc 4 warning cleanup */
 diff --git a/osfmk/kern/boot_progress.h b/osfmk/kern/boot_progress.h
 index 92f70b4..ffa56b7 100644
 --- a/osfmk/kern/boot_progress.h
@@ -719,10 +1122,20 @@ index 92f70b4..ffa56b7 100644
  #endif
  #endif
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index c3b6ac2..b53a865 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1370,6 +1370,10 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1258,6 +1258,10 @@
+ #endif
+ 
+ 	/* For very early panics before XNU serial initialization. */
++#if __arm64__
++	extern void bootlog_panic_enter(void);
++	bootlog_panic_enter();
++#endif
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
+@@ -1370,6 +1374,10 @@
  void __attribute__((noinline, optnone))
  panic_spin_forever(void)
  {
@@ -733,6 +1146,59 @@ index c3b6ac2..b53a865 100644
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
  		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -177,6 +177,7 @@
+ 
+ #if __arm64__
+ #include <arm/cpu_data_internal.h>
++#include <arm64/bootlog.h>
+ #endif
+ 
+ #ifdef HAS_APPLE_PAC
+@@ -925,6 +926,9 @@
+ void
+ consdebug_putc(char c)
+ {
++#if __arm64__
++	bool bootlog_owned = bootlog_consdebug_enter(c);
++#endif
+ 	console_write_char(c);
+ 
+ 	debug_putc(c);
+@@ -936,11 +940,19 @@
+ 		/* Use SPTM's serial interface for early serial output. */
+ 		sptm_serial_putc(c);
+ 	}
++#if __arm64__
++	if (bootlog_owned) {
++		bootlog_consdebug_exit();
++	}
++#endif
+ }
+ 
+ void
+ consdebug_putc_unbuffered(char c)
+ {
++#if __arm64__
++	bool bootlog_owned = bootlog_consdebug_enter(c);
++#endif
+ 	console_write_unbuffered(c);
+ 
+ 	debug_putc(c);
+@@ -952,6 +964,11 @@
+ 		/* Use SPTM's serial interface for early serial output. */
+ 		sptm_serial_putc(c);
+ 	}
++#if __arm64__
++	if (bootlog_owned) {
++		bootlog_consdebug_exit();
++	}
++#endif
+ }
+ 
+ void
 diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
 index fea9411..0f03200 100644
 --- a/pexpert/arm/pe_kprintf.c

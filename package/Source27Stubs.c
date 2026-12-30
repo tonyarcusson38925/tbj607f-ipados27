@@ -7,11 +7,16 @@
 #define STUB __attribute__((weak, visibility("hidden")))
 extern int printf(const char *, ...);
 
-/* Startup stages: to the console, hence the USB log. */
+/* Startup and process stages: route directly to arm64/bootlog.c (ramoops + live framebuffer),
+ * falling back to console printf only when bootlog symbols are absent in standalone host tests. */
+extern void bootlog_stage(const char *stage);
+extern void bootlog_process(int pid, const char *name, const char *stage);
 STUB void boot_log_checkpoint(const char *stage);
-STUB void boot_log_checkpoint(const char *stage) { printf("[startup checkpoint] %s\n", stage); }
+STUB void boot_log_checkpoint(const char *stage) { printf("[startup checkpoint] %s\n", stage); bootlog_stage(stage); }
 STUB void boot_progress_stage(const char *stage);
-STUB void boot_progress_stage(const char *stage) { printf("[stage] %s\n", stage); }
+STUB void boot_progress_stage(const char *stage) { bootlog_stage(stage); }
+STUB void boot_progress_process_stage(int pid, const char *name, const char *text);
+STUB void boot_progress_process_stage(int pid, const char *name, const char *text) { bootlog_process(pid, name, text); }
 /* This board's BootLog.c does not export its refusal text. */
 STUB const char *volatile boot_log_open_refusal = "reason not exported on this board";
 

@@ -240,6 +240,8 @@ jobs:
             rm -rf drivers/ShengUfs
             cp -a device/drivers/ShengUfs drivers/ShengUfs
           fi
+          echo "== Patching ArmCpu virtual timer PPI to SM7225 INTID 19 =="
+          patch -p1 --fuzz=0 -d drivers/ArmCpu < device/patches/armcpu/tbj607f-timer-intid19.patch
           ./unixnu build kernel --skip-prelink --os "$UNIXNU_CI_OS"
           echo "== Building RELEASE fileset comparison reference =="
           (

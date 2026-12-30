@@ -1,0 +1,110 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -149,7 +149,9 @@
+ static volatile uint32_t gPsciParkedMask = 0;
+ static uint64_t gPsciResetEntry = 0;
+ static struct armcpu_psci_core *gPsciCore = nullptr;
+-static const uint32_t kVirtualTimerPpi = 27;
++// TB-J607F (SM7225 / lagoon): CNTV (EL1 virtual timer) is GIC_PPI 3 = INTID 19 (not Apple/SM8250 INTID 27).
++// Override at runtime with boot-arg armcpu-timer-intid=<16..31> if needed.
++static uint32_t gVirtualTimerPpi = 19;
+ static bool psciConduit (bool *hvc);
+ static void armcpuPlatformSleep (boolean_t bootCpu);
+ 
+@@ -202,8 +204,8 @@
+ 
+ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
+ 
+-// Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
+-static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
++// Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI (default SM7225 INTID 19).
++static uint32_t gSgiPpiEnable = 1U | (1U << 19);
+ 
+ static const uint32_t kIpiSpiBase = 1004;   // INTIDs 1004..1019 stand for 'IPI to logical core 0..15'
+ static_assert (kIpiSpiBase + ARMCPU_SMP_SLOTS <= 1020 && (kIpiSpiBase / 32) == ((kIpiSpiBase + ARMCPU_SMP_SLOTS - 1) / 32),
+@@ -623,10 +625,13 @@
+   write32 (sgi, 0x80, 0xffffffff);
+   write32 (sgi, 0xd00, 0);
+   write32 (sgi, 0x280, 0xffffffff);
++  const uint32_t timerPrioOff = 0x400U + (gVirtualTimerPpi / 4U) * 4U;
++  const uint32_t timerPrioVal = (0x80808080U & ~(0xffU << ((gVirtualTimerPpi % 4U) * 8U))) |
++                                (0x60U << ((gVirtualTimerPpi % 4U) * 8U));
+   for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
+-    write32 (sgi, offset, offset == 0x418 ? 0x60808080U : 0x80808080U);
+-  }
+-  if (!local) { write32 (sgi, 0x100, kSgiPpiEnable); }
++    write32 (sgi, offset, offset == timerPrioOff ? timerPrioVal : 0x80808080U);
++  }
++  if (!local) { write32 (sgi, 0x100, gSgiPpiEnable); }
+   __asm__ volatile ("dsb sy" ::: "memory");
+   return waitClear (redist, 0, 8);
+ }
+@@ -655,7 +660,7 @@
+   __asm__ volatile ("msr icc_bpr1_el1, %0" :: "r" (value) : "memory");
+   if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; }
+   if (!secondary || !gRemoteGic) {
+-    write32 (redist + 0x10000, 0x100, kSgiPpiEnable);
++    write32 (redist + 0x10000, 0x100, gSgiPpiEnable);
+     write32 (dist, 0, read32 (dist, 0) | 0x12U);
+   }
+   value = 1;
+@@ -718,6 +723,12 @@
+     if (gBootRegistered != 0) { drainPending (); }
+     return true;
+   } else {
++    uint32_t timerIntid = gVirtualTimerPpi;
++    if (PE_parse_boot_argn ("armcpu-timer-intid", &timerIntid, sizeof (timerIntid)) &&
++        timerIntid >= 16U && timerIntid <= 31U) {
++      gVirtualTimerPpi = timerIntid;
++      gSgiPpiEnable = 1U | (1U << timerIntid);
++    }
+     uint64_t bootMpidr;
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
+     armcpu_boot_mpidr = static_cast<uint32_t> (bootMpidr);
+@@ -1260,13 +1271,16 @@
+       *rewakes = *rewakes + 1;
+     }
+     uintptr_t sgi = redist + 0x10000;
+-    if ((read32 (sgi, 0x100) & kSgiPpiEnable) != kSgiPpiEnable) {
++    if ((read32 (sgi, 0x100) & gSgiPpiEnable) != gSgiPpiEnable) {
+       write32 (sgi, 0x80, 0xffffffff);
+       write32 (sgi, 0xd00, 0);
++      const uint32_t timerPrioOff = 0x400U + (gVirtualTimerPpi / 4U) * 4U;
++      const uint32_t timerPrioVal = (0x80808080U & ~(0xffU << ((gVirtualTimerPpi % 4U) * 8U))) |
++                                    (0x60U << ((gVirtualTimerPpi % 4U) * 8U));
+       for (unsigned off = 0x400; off < 0x420; off += 4) {
+-        write32 (sgi, off, off == 0x418 ? 0x60808080U : 0x80808080U);
++        write32 (sgi, off, off == timerPrioOff ? timerPrioVal : 0x80808080U);
+       }
+-      write32 (sgi, 0x100, kSgiPpiEnable);
++      write32 (sgi, 0x100, gSgiPpiEnable);
+       __asm__ volatile ("dsb sy" ::: "memory");
+       (void)waitClear (redist, 0, 8U);
+       *rewakes = *rewakes + 1;
+@@ -1320,7 +1334,7 @@
+              static_cast<unsigned long long> (__atomic_load_n (&armcpu_spi_storm_count, __ATOMIC_RELAXED)),
+              __atomic_load_n (&armcpu_spi_storm_id, __ATOMIC_RELAXED));
+     }
+-    if (intid == 27) {
++    if (intid == gVirtualTimerPpi) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+       armcpu_core_timer[slot] = armcpu_core_timer[slot] + 1;
+       timerTaken (core, core.wakeOpen != 0);
+@@ -1488,7 +1502,7 @@
+   if ((mpidr & 0xff) < 16) {
+     const uint64_t base = ((mpidr & 0xff00000000ULL) << 16) | ((mpidr & 0xff0000) << 16) | ((mpidr & 0xff00) << 8) | (1ULL << (mpidr & 0xff));
+     for (uint64_t intid = 0; intid < 16; intid++) {
+-      if (!(kSgiPpiEnable & (1U << intid))) { continue; }
++      if (!(gSgiPpiEnable & (1U << intid))) { continue; }
+       const uint64_t sgi = base | (intid << 24);
+       uint64_t h = 1023, ta, tb;
+       __asm__ volatile ("dsb ishst\n\tisb\n\tmrs %0, cntvct_el0\n\tisb" : "=r" (ta) :: "memory");
+@@ -1722,7 +1736,7 @@
+     __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (hppir));
+     intid = static_cast<uint32_t> (hppir & 0xffffff);
+     if (intid >= 1020) { continue; }
+-    if (intid == kVirtualTimerPpi) {
++    if (intid == gVirtualTimerPpi) {
+       uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
+       for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
+       const uint32_t source = armcpu_sleep_pending_source (pending, keep);
