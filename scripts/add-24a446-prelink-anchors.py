@@ -12,6 +12,12 @@ AppleM2ScalerCSCDriver, IOAVFamily, IOHDCPFamily, and IOSurface):
   - _thread_set_allocation_name: com.apple.iokit.IOGPUFamily (4 call sites)
   - __ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv: com.apple.iokit.IOSurface (1 call site)
 
+Also ensures the verified 24A446 data anchor is present:
+  - _vnop_listxattr_desc: 4 com.apple.filesystems.apfs vnodeopv_entry_desc slots
+    (Run #24 dropped this from reference data names 237->236, leaving raw original
+    offset 0x4894f10 which collided with native _zone_array+0x1c10 and aborted in
+    _vfs_fsadd+0x364!)
+
 All original VAs, sizes, and SHA-256 digests were computed via XnuPrelink's own
 kc_image.Image + fileset_match.Side parser against iPadOS 27.0.1 24A446
 kernelcache.release.ipad17 (SHA-256 38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a).
@@ -80,6 +86,54 @@ ANCHORS = [
     },
 ]
 
+DATA_ANCHORS = [
+    {
+        "original": "0xfffffe000b898f10",
+        "native_symbol": "_vnop_listxattr_desc",
+        "addend": 0,
+        "evidence": (
+            "struct vnodeop_desc whose vdesc_name (+8) points to the string \"vnop_listxattr\"; "
+            "it follows vnop_read_desc in the descriptor table. Present in gts7xlwifi's 30-entry "
+            "24A446 fixture but absent in CI's pinned 29-entry XnuPrelink checkout, causing Run #24 "
+            "to leave 4 APFS vnodeopv_entry_desc slots at raw 0x4894f10 (_zone_array+0x1c10) and "
+            "abort in _vfs_fsadd+0x364. Source: bsd/vfs/vnode_if.c."
+        ),
+    },
+]
+
+
+def _ensure_entries(
+    entries: list[dict],
+    desired: list[dict],
+    kind: str,
+    check_only: bool,
+    check_sha: bool,
+) -> tuple[list[str], list[str]]:
+    by_sym = {e.get("native_symbol"): e for e in entries}
+    by_orig = {e.get("original"): e for e in entries}
+    added: list[str] = []
+    missing: list[str] = []
+    for anchor in desired:
+        sym = anchor["native_symbol"]
+        orig = anchor["original"]
+        if sym in by_sym:
+            existing = by_sym[sym]
+            if existing.get("original") != orig or (
+                check_sha and existing.get("original_sha256") != anchor["original_sha256"]
+            ):
+                raise SystemExit(f"ERROR: conflicting existing {kind} anchor for {sym}: {existing}")
+            if not check_sha and existing.get("addend", 0) != anchor.get("addend", 0):
+                raise SystemExit(f"ERROR: conflicting existing {kind} addend for {sym}: {existing}")
+            continue
+        if orig in by_orig:
+            raise SystemExit(f"ERROR: conflicting existing {kind} anchor for {orig}: {by_orig[orig]}")
+        if check_only:
+            missing.append(f"{kind}:{sym}")
+        else:
+            entries.append(anchor)
+            added.append(f"{kind}:{sym}")
+    return added, missing
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,43 +153,24 @@ def main() -> int:
 
     path: Path = args.fixture
     data = json.loads(path.read_text(encoding="utf-8"))
-    functions = data["functions"]
-    by_sym = {f.get("native_symbol"): f for f in functions}
-    by_orig = {f.get("original"): f for f in functions}
-
-    added: list[str] = []
-    missing: list[str] = []
-    for anchor in ANCHORS:
-        sym = anchor["native_symbol"]
-        orig = anchor["original"]
-        if sym in by_sym:
-            existing = by_sym[sym]
-            if (
-                existing.get("original") != orig
-                or existing.get("original_sha256") != anchor["original_sha256"]
-            ):
-                raise SystemExit(f"ERROR: conflicting existing anchor for {sym}: {existing}")
-            continue
-        if orig in by_orig:
-            raise SystemExit(f"ERROR: conflicting existing anchor for {orig}: {by_orig[orig]}")
-        if args.check:
-            missing.append(sym)
-        else:
-            functions.append(anchor)
-            added.append(sym)
+    fn_added, fn_missing = _ensure_entries(data["functions"], ANCHORS, "func", args.check, True)
+    data_added, data_missing = _ensure_entries(data.setdefault("data", []), DATA_ANCHORS, "data", args.check, False)
+    added = fn_added + data_added
+    missing = fn_missing + data_missing
+    total = len(ANCHORS) + len(DATA_ANCHORS)
 
     if args.check:
         if missing:
             print("Missing anchors:", ", ".join(missing))
             return 1
-        print(f"All {len(ANCHORS)} anchors already present in {path}")
+        print(f"All {total} anchors already present in {path}")
         return 0
 
     if added:
         path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
         print(f"Added {len(added)} anchor(s) to {path}: {', '.join(added)}")
     else:
-        print(f"All {len(ANCHORS)} anchors already present in {path}")
+        print(f"All {total} anchors already present in {path}")
     return 0
 
 
