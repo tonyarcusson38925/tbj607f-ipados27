@@ -1,0 +1,48 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1648,6 +1648,44 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++	/* TB-J607F opt-in exit tracer for bring-up daemons (tbj-exit-trace=1). */
++	{
++		static int trace_arg = -1;
++		if (__improbable(trace_arg == -1)) {
++			int val = 0;
++			trace_arg = (PE_parse_boot_argn("tbj-exit-trace", &val, sizeof(val)) && val == 1) ? 1 : 0;
++		}
++		if (trace_arg == 1 && p != NULL) {
++			const char *nm = p->p_name;
++			bool key = (proc_getpid(p) == 1 ||
++			    !strcmp(nm, "securityd") || !strcmp(nm, "lsd") ||
++			    !strcmp(nm, "mobileactivationd") || !strcmp(nm, "SpringBoard") ||
++			    !strcmp(nm, "backboardd") || !strcmp(nm, "runningboardd") ||
++			    !strcmp(nm, "lockdownd") || !strcmp(nm, "suggestd") ||
++			    !strcmp(nm, "assistantd") || !strcmp(nm, "PurpleBuddy") ||
++			    !strcmp(nm, "Setup") || !strcmp(nm, "PosterBoard") ||
++			    !strcmp(nm, "AccessibilityUIServer"));
++			if (key) {
++				static unsigned logged;
++				if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 120) {
++					extern void bootlog_stage(const char *);
++					char line[224];
++					const char *desc = exit_reason ? exit_reason_get_string_desc(exit_reason) : NULL;
++					if (!desc) desc = "";
++					snprintf(line, sizeof(line), "tbj exit %s[%d] w=0x%x r=%u/0x%llx %.120s",
++					    nm, proc_getpid(p), rv,
++					    exit_reason ? exit_reason->osr_namespace : 0u,
++					    exit_reason ? (unsigned long long)exit_reason->osr_code : 0ULL,
++					    desc);
++					for (size_t i = 0; line[i]; ++i) {
++						if ((unsigned char)line[i] < 32 || (unsigned char)line[i] > 126) line[i] = ' ';
++					}
++					bootlog_stage(line);
++				}
++			}
++		}
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.

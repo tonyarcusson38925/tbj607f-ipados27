@@ -35,3 +35,8 @@ t970-bindfs-nested-authorized.patch
 t970-crash-where.patch
 apollo/apollo-lsd-jetsam.patch
 t970-no-system-sleep.patch
+
+# Run #26: avoid redundant 4 KiB re-hash on verified OS/SystemOS + cache 4 KiB hashes + opt-in daemon exit trace:
+apollo/apollo-signature-once.patch
+apollo/apollo-signature-storage.patch
+tbj607f-exit-trace.patch

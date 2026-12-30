@@ -1,0 +1,84 @@
+Files on the authenticated OS and SystemOS volumes are not read and hashed again when their signature is added, xnu-12377.121.6.
+With 4 KiB kernel pages a signature over 16 KiB pages needs its own list of 4 KiB hashes, made by reading the whole file
+(native-4k-signature-hash-cache.patch). For the 5.7 GB shared cache that was 31 s of launchd at every start. The storage driver
+already checks each 4 KiB block of those two read-only volumes against a signed list at every read and refuses all reads after a
+mismatch, so their pages are taken as checked. Files anywhere else are read and hashed as before.
+--- a/bsd/kern/ubc_subr.c	2026-12-25 01:49:44.262764616 -0600
++++ b/bsd/kern/ubc_subr.c	2026-12-25 01:49:44.293291744 -0600
+@@ -5952,6 +5952,47 @@
+ #define CS_NATIVE4K_CHUNK       (1024 * 1024)
+ #define CS_NATIVE4K_UNCACHED    (32 * 1024 * 1024)
+ 
++/*
++ * apollo: whether a file's every block is checked against a signed hash list as it is read (kits/Sm8250Ufs/VerifiedOS.cpp): the read-only
++ * OS and SystemOS volumes, also through a bindfs. A failed block there ends all reads, so an answer stays true.
++ */
++static bool
++cs_native4k_storage_verified(vnode_t vp)
++{
++	extern int bindfs_getbackingvnode(vnode_t, vnode_t *);
++	extern int native_sm8250_ufs_authenticates_root(dev_t);
++	extern int native_sm8250_ufs_authenticates_systemos(dev_t);
++	static dev_t known[2] = { NODEV, NODEV };
++	vnode_t backing = NULLVP, device;
++	bool verified = false;
++
++	if (strcmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "bindfs") == 0) {
++		if (bindfs_getbackingvnode(vp, &backing) != 0 || backing == NULLVP) {
++			return false;
++		}
++		vp = backing;
++	}
++	mount_t mp = vnode_mount(vp);
++	if ((vfs_flags(mp) & MNT_RDONLY) && strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0 && (device = vfs_devvp(mp)) != NULLVP) {
++		dev_t dev = vnode_specrdev(device);
++
++		vnode_put(device);
++		if (dev != NODEV && (dev == known[0] || dev == known[1])) {
++			verified = true;
++		} else if (native_sm8250_ufs_authenticates_root(dev)) {
++			known[0] = dev;
++			verified = true;
++		} else if (native_sm8250_ufs_authenticates_systemos(dev)) {
++			known[1] = dev;
++			verified = true;
++		}
++	}
++	if (backing != NULLVP) {
++		vnode_put(backing);
++	}
++	return verified;
++}
++
+ __attribute__((noinline))
+ static int
+ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -5987,6 +6028,14 @@
+ 	    round_page_overflow(allocation, &allocation)) {
+ 		return EOVERFLOW;
+ 	}
++	/* apollo: a page count without a list says the storage checks the pages (cs_validate_hash). Reading and hashing the 5.7 GB shared
++	 * cache here took launchd 31 s before anything else started. */
++	if (cs_native4k_storage_verified(vp)) {
++		blob->csb_native4k_hashes = NULL;
++		blob->csb_native4k_hashes_size = 0;
++		blob->csb_native4k_hash_count = count;
++		return 0;
++	}
+ 	kr = kmem_alloc(kernel_map, &storage, allocation,
+ 	    KMA_KOBJECT | KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_SECURITY);
+ 	if (kr != KERN_SUCCESS) {
+@@ -6149,6 +6198,13 @@
+ #if defined(XNU_NATIVE_CS_HASH_CACHE) && XNU_NATIVE_CS_HASH_CACHE
+ 			if (PAGE_SHIFT == 12 && blob->csb_hash_pageshift == 14) {
+ 				vm_size_t index = (vm_size_t)offset >> PAGE_SHIFT;
++				if (blob->csb_native4k_hashes == NULL && index < blob->csb_native4k_hash_count &&
++				    !(offset & PAGE_MASK) && offset < codeLimit) {
++					/* apollo: checked by the storage driver when it was read (cs_native4k_prepare) */
++					*bytes_processed = PAGE_SIZE;
++					*tainted = offset + PAGE_SIZE > codeLimit ? CS_VALIDATE_NX : 0;
++					return TRUE;
++				}
+ 				if ((offset & PAGE_MASK) || offset >= codeLimit ||
+ 				    blob->csb_native4k_hashes == NULL ||
+ 				    index >= blob->csb_native4k_hash_count ||

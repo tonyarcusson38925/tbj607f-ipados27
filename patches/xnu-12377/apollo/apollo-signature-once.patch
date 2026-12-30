@@ -1,0 +1,82 @@
+--- a/bsd/kern/ubc_subr.c	2026-12-25 00:15:53.289075675 -0600
++++ b/bsd/kern/ubc_subr.c	2026-12-25 00:15:53.328445930 -0600
+@@ -3960,10 +3960,59 @@
+ 	return 0;
+ }
+ 
++/*
++ * apollo: the finished 4 KiB hash lists of the large files (the shared cache), by the hash of their signature. Messages' BlastDoor maps
++ * the cache from the cryptex's other mount, /private/preboot/Cryptexes/OS, so those files are vnodes of their own, and all 3 GB were read
++ * and hashed again at each of its starts. The same signature means the same page hashes, and every page is still checked against them
++ * when it is read. An entry belongs to a published blob and goes with it.
++ */
++static struct {
++	uint8_t cdhash[CS_CDHASH_LEN];
++	const uint8_t *hashes;
++	vm_size_t size;
++} cs_native4k_known[128];
++static LCK_GRP_DECLARE(cs_native4k_known_grp, "cs_native4k_known");
++static LCK_MTX_DECLARE(cs_native4k_known_lock, &cs_native4k_known_grp);
++
++static void
++cs_native4k_known_change(const uint8_t *old, const uint8_t *hashes, vm_size_t size, const uint8_t *cdhash)
++{
++	lck_mtx_lock(&cs_native4k_known_lock);
++	for (size_t i = 0; i < sizeof(cs_native4k_known) / sizeof(cs_native4k_known[0]); i++) {
++		if (cs_native4k_known[i].hashes == old) {
++			cs_native4k_known[i].hashes = hashes;
++			cs_native4k_known[i].size = size;
++			if (hashes != NULL) {
++				memcpy(cs_native4k_known[i].cdhash, cdhash, CS_CDHASH_LEN);
++			}
++			break;
++		}
++	}
++	lck_mtx_unlock(&cs_native4k_known_lock);
++}
++
++static bool
++cs_native4k_known_copy(const uint8_t *cdhash, void *to, vm_size_t size)
++{
++	bool found = false;
++
++	lck_mtx_lock(&cs_native4k_known_lock);
++	for (size_t i = 0; i < sizeof(cs_native4k_known) / sizeof(cs_native4k_known[0]) && !found; i++) {
++		if (cs_native4k_known[i].hashes != NULL && cs_native4k_known[i].size == size &&
++		    bcmp(cs_native4k_known[i].cdhash, cdhash, CS_CDHASH_LEN) == 0) {
++			memcpy(to, cs_native4k_known[i].hashes, size);
++			found = true;
++		}
++	}
++	lck_mtx_unlock(&cs_native4k_known_lock);
++	return found;
++}
++
+ static void
+ cs_blob_cleanup(struct cs_blob *blob)
+ {
+ 	if (blob->csb_native4k_hashes != NULL) {
++		cs_native4k_known_change(blob->csb_native4k_hashes, NULL, 0, NULL);
+ 		kmem_free(kernel_map, (vm_offset_t)blob->csb_native4k_hashes,
+ 		    blob->csb_native4k_hashes_size);
+ 		blob->csb_native4k_hashes = NULL;
+@@ -5950,7 +5999,8 @@
+ 	}
+ 	/* Executables are faulted in right after their signature is added and stay cached. */
+ 	ioflags = limit > CS_NATIVE4K_UNCACHED ? IO_NOCACHE : 0;
+-	for (chunk = 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
++	const bool known = limit > CS_NATIVE4K_UNCACHED && cs_native4k_known_copy(blob->csb_cdhash, (void *)storage, allocation);
++	for (chunk = known ? limit : 0; chunk < limit; chunk += CS_NATIVE4K_CHUNK) {
+ 		size_t chunk_length = MIN((uint64_t)CS_NATIVE4K_CHUNK, limit - chunk);
+ 		int resid = 0;
+ 		off_t position;
+@@ -6011,6 +6061,9 @@
+ 	blob->csb_native4k_hashes = (const uint8_t *)storage;
+ 	blob->csb_native4k_hashes_size = allocation;
+ 	blob->csb_native4k_hash_count = count;
++	if (limit > CS_NATIVE4K_UNCACHED && !known) {
++		cs_native4k_known_change(NULL, blob->csb_native4k_hashes, allocation, blob->csb_cdhash);
++	}
+ 	storage = 0;
+ 	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
+ 	error = 0;
