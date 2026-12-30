@@ -48,3 +48,9 @@ t970-hw-pagesize-sysctl.patch
 
 # Run #28: opt-in fsync/F_FULLFSYNC/F_BARRIERFSYNC error tracer (tbj-fsync-trace=1):
 tbj607f-fsync-trace.patch
+
+# Run #29: full 6 GiB DRAM extend/holes + clean shutdown:
+t970-dram-extend.patch
+t970-dram-holes.patch
+t970-shutdown-failsafe.patch
+t970-shutdown-readonly-system.patch

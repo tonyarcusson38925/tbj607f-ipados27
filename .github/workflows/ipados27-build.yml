@@ -242,6 +242,8 @@ jobs:
           fi
           echo "== Patching ArmCpu virtual timer PPI to SM7225 INTID 19 =="
           patch -p1 --fuzz=0 -d drivers/ArmCpu < device/patches/armcpu/tbj607f-timer-intid19.patch
+          echo "== Patching RamBlock Mode A threshold to keep 4 GiB Data seed RW =="
+          patch -p1 --fuzz=0 -d drivers/RamBlock < device/patches/ramblock/tbj607f-4g-mode-a.patch
           ./unixnu build kernel --skip-prelink --os "$UNIXNU_CI_OS"
           echo "== Building RELEASE fileset comparison reference =="
           (

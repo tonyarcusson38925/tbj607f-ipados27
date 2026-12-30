@@ -1,0 +1,14 @@
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4286,7 +4286,10 @@
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
+-	if (uip->u_only_non_system
++	/* gts7xlwifi: the read-only system volumes stay mounted at shutdown. The SystemOS union drops one reference too many on the
++	 * covered root vnode, and the forced vflush of the OS volume then panics (vnode_rele_ext usecount -ve; the first start of
++	 * iPadOS 27 on the tablet, 2026-12-26). They hold no unwritten data, and Data is unmounted in the first pass. */
++	if ((uip->u_only_non_system || (mp->mnt_flag & MNT_RDONLY))
+ 	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF

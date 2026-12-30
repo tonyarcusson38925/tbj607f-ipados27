@@ -1,0 +1,13 @@
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -405,7 +405,9 @@
+   if(packedInput){
+     if(!ramPackedLayout(memory,bytes,&logical))return false;
+     struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;
+-    if(logical>0x80000000ULL){
++    /* TB-J607F: keep 4 GiB packed Data seeds in Mode A (full-RW flat sparse page-pointer
++     * table, 8 MiB for 4 GiB) instead of read-only Mode B (which rejects writes with EBUSY). */
++    if(logical>0x200000000ULL){
+       uint64_t nonzero=0;
+       if(!seedCountNonzero(memory,bytes,&nonzero))return false;
+       big.bytes=logical;big.capacity=nonzero;
