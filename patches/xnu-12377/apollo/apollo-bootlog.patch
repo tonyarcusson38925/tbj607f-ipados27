@@ -25,7 +25,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/osfmk/arm64/bootlog.c
-@@ -0,0 +1,907 @@
+@@ -0,0 +1,927 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
 + * Boot log in a Linux ramoops console zone with live framebuffer mirror; see bootlog.h.
@@ -73,6 +73,18 @@ index 0000000..1111111
 +static volatile uint32_t bootlog_position;      /* bytes written since the log opened */
 +static volatile uint32_t bootlog_inflight;      /* concurrent bootlog_store writers */
 +static void (*volatile bootlog_usb_poll_fn)(void);
++extern size_t qcom_usb_debug_write(const void *bytes, size_t count) __attribute__((weak_import));
++static void bootlog_usb_line3(const char *a, const char *b, const char *c) {
++	char buf[256]; size_t n = 0;
++	if (!&qcom_usb_debug_write) return;
++	const char *parts[3] = {a, b, c};
++	for (unsigned k = 0; k < 3; k++) {
++		if (!parts[k]) continue;
++		for (const char *p = parts[k]; *p && n < sizeof(buf) - 2; p++) buf[n++] = *p;
++	}
++	if (n == 0 || buf[n - 1] != '\n') buf[n++] = '\n';
++	(void)qcom_usb_debug_write(buf, n);
++}
 +static uint64_t bootlog_deadline;               /* counter value of the timed reset; 0: none */
 +static bool bootlog_panic_reset = true;
 +static bool bootlog_psci_hvc;
@@ -595,7 +607,11 @@ index 0000000..1111111
 +void
 +bootlog_stage(const char *stage)
 +{
-+	if (stage == NULL || (bootlog_zone == NULL && !bootlog_fb_active())) {
++	if (stage == NULL) {
++		return;
++	}
++	bootlog_usb_line3(stage, NULL, NULL);
++	if (bootlog_zone == NULL && !bootlog_fb_active()) {
 +		return;
 +	}
 +	bootlog_stamp();
@@ -613,6 +629,9 @@ index 0000000..1111111
 +	}
 +	const char *pname = name ? name : "?";
 +	const char *pstage = stage ? stage : "";
++	if (!bootlog_trace_all_procs && bootlog_contains(pstage, "exec load_machfile")) {
++		return;
++	}
 +	if (!bootlog_trace_all_procs && pid > 32 && !bootlog_contains(pstage, "REFUSED")) {
 +		bool key_proc = (
 +			strcmp(pname, "launchd") == 0 ||
@@ -639,6 +658,7 @@ index 0000000..1111111
 +	bootlog_text(": ");
 +	bootlog_text(pstage);
 +	bootlog_putc_raw('\n');
++	bootlog_usb_line3(pname, ": ", pstage);
 +}
 +
 +void
