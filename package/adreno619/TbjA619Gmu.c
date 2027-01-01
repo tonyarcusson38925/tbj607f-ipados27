@@ -179,6 +179,97 @@ tbj_a619_gmu_hfi_init(struct tbj_a619_gmu_state *st,
 	return 0;
 }
 
+static void
+rscc_wr(const struct tbj_a619_gmu_ops *ops, uint32_t reg, uint32_t val)
+{
+	ops->wr32(ops->ctx, TBJ_GMU_RSCC_BASE + ((uint64_t)reg << 2), val);
+}
+
+static uint32_t
+rscc_rd(const struct tbj_a619_gmu_ops *ops, uint32_t reg)
+{
+	return ops->rd32(ops->ctx, TBJ_GMU_RSCC_BASE + ((uint64_t)reg << 2));
+}
+
+static void
+pdc_wr(const struct tbj_a619_gmu_ops *ops, uint32_t reg, uint32_t val)
+{
+	ops->wr32(ops->ctx, TBJ_GMU_PDC_BASE + ((uint64_t)reg << 2), val);
+}
+
+static void
+pdc_seq_wr(const struct tbj_a619_gmu_ops *ops, uint32_t reg, uint32_t val)
+{
+	ops->wr32(ops->ctx, TBJ_GMU_PDC_SEQ_BASE + ((uint64_t)reg << 2), val);
+}
+
+void
+tbj_a619_gmu_rpmh_init(const struct tbj_a619_gmu_ops *ops)
+{
+	if (ops == NULL || ops->wr32 == NULL) {
+		return;
+	}
+	/* Verbatim A619 path from Linux a6xx_gmu.c:692-776 (pdc_address_offset=0x300a0). */
+	rscc_wr(ops, TBJ_RSCC_STATUS0_DRV0, (1u << 24));
+	rscc_wr(ops, TBJ_RSCC_PDC_SLAVE_ID_DRV0, 1u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_DATA, 0u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_ADDR, 0u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_DATA + 2u, 0u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_ADDR + 2u, 0u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_DATA + 4u, 0x80000000u);
+	rscc_wr(ops, TBJ_RSCC_HIDDEN_TCS_CMD0_ADDR + 4u, 0u);
+	rscc_wr(ops, TBJ_RSCC_OVERRIDE_START_ADDR, 0u);
+	rscc_wr(ops, TBJ_RSCC_PDC_SEQ_START_ADDR, 0x4520u);
+	rscc_wr(ops, TBJ_RSCC_PDC_MATCH_VALUE_LO, 0x4510u);
+	rscc_wr(ops, TBJ_RSCC_PDC_MATCH_VALUE_HI, 0x4514u);
+
+	/* RSC sequencer uCode for sleep/wake (A619 / non-A650). */
+	rscc_wr(ops, TBJ_RSCC_SEQ_MEM_0_DRV0 + 0u, 0xa7a506a0u);
+	rscc_wr(ops, TBJ_RSCC_SEQ_MEM_0_DRV0 + 1u, 0xa1e6a6e7u);
+	rscc_wr(ops, TBJ_RSCC_SEQ_MEM_0_DRV0 + 2u, 0xa2e081e1u);
+	rscc_wr(ops, TBJ_RSCC_SEQ_MEM_0_DRV0 + 3u, 0xe9a982e2u);
+	rscc_wr(ops, TBJ_RSCC_SEQ_MEM_0_DRV0 + 4u, 0x0020e8a8u);
+
+	/* PDC sequencer uCode. */
+	pdc_seq_wr(ops, TBJ_PDC_GPU_SEQ_MEM_0 + 0u, 0xfebea1e1u);
+	pdc_seq_wr(ops, TBJ_PDC_GPU_SEQ_MEM_0 + 1u, 0xa5a4a3a2u);
+	pdc_seq_wr(ops, TBJ_PDC_GPU_SEQ_MEM_0 + 2u, 0x8382a6e0u);
+	pdc_seq_wr(ops, TBJ_PDC_GPU_SEQ_MEM_0 + 3u, 0xbce3e284u);
+	pdc_seq_wr(ops, TBJ_PDC_GPU_SEQ_MEM_0 + 4u, 0x002081fcu);
+
+	/* TCS1 (sleep) */
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD_EN_BANK, 7u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD_WAIT_BANK, 0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CONTROL, 0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_MSGID, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_ADDR, 0x30010u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_DATA, 1u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_MSGID + 4u, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_ADDR + 4u, 0x30000u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_DATA + 4u, 0x0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_MSGID + 8u, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_ADDR + 8u, 0x300a0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS1_CMD0_DATA + 8u, 0x0u);
+
+	/* TCS3 (wake) */
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD_EN_BANK, 7u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD_WAIT_BANK, 0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CONTROL, 0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_MSGID, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_ADDR, 0x30010u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_DATA, 2u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_MSGID + 4u, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_ADDR + 4u, 0x30000u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_DATA + 4u, 0x2u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_MSGID + 8u, 0x10108u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_ADDR + 8u, 0x300a0u);
+	pdc_wr(ops, TBJ_PDC_GPU_TCS3_CMD0_DATA + 8u, 0x3u);
+
+	pdc_wr(ops, TBJ_PDC_GPU_SEQ_START_ADDR, 0u);
+	pdc_wr(ops, TBJ_PDC_GPU_ENABLE_PDC, 0x80000001u);
+	gmu_mb();
+}
+
 int
 tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
     const struct tbj_a619_gmu_ops *ops)
@@ -188,11 +279,8 @@ tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
 		return -1;
 	}
 
-	/* Bus/cache setup + RPMH enable (matches a6xx_gmu.c:824-857). */
-	gmu_wr(ops, TBJ_GMU_SYS_BUS_CONFIG, 0x1u);
-	gmu_wr(ops, TBJ_GMU_ICACHE_CONFIG, 0x1u);
-	gmu_wr(ops, TBJ_GMU_DCACHE_CONFIG, 0x1u);
-	gmu_wr(ops, TBJ_GMU_RPMH_CTRL, GMU_RPMH_ENABLE_ALL);
+	/* Enable TCM retention (a6xx_gmu.c:951). */
+	gmu_wr(ops, TBJ_GMU_GENERAL_7, 1u);
 
 	/* Release AHB fence & wake RSCC sequencer. */
 	gmu_wr(ops, TBJ_GMU_AO_AHB_FENCE_CTRL, 0u);
@@ -203,14 +291,21 @@ tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
 			rscc_ok = true;
 			break;
 		}
-		ops->delay_us(ops->ctx, 5u);
+		ops->delay_us(ops->ctx, 10u);
 	}
-	gmu_wr(ops, TBJ_GMU_RSCC_CONTROL_REQ, 0u);
 	if (!rscc_ok) {
+		st->last_init_res = gmu_rd(ops, TBJ_GMU_RSCC_CONTROL_ACK);
 		return -10;
 	}
+	for (uint32_t i = 0; i < 200u; i++) {
+		if (rscc_rd(ops, TBJ_RSCC_SEQ_BUSY_DRV0) == 0u) {
+			break;
+		}
+		ops->delay_us(ops->ctx, 10u);
+	}
+	gmu_wr(ops, TBJ_GMU_RSCC_CONTROL_REQ, 0u);
 
-	/* Configure CM3 boot + HFI table address + A6xx AHB fence range + chip ID. */
+	/* Configure CM3 boot + HFI table address + A6xx AHB fence range + chip ID + log buf. */
 	gmu_wr(ops, TBJ_GMU_CM3_FW_INIT_RESULT, 0u);
 	gmu_wr(ops, TBJ_GMU_CM3_BOOT_CONFIG, 0x02u);
 	gmu_wr(ops, TBJ_GMU_HFI_QTBL_ADDR, st->hfi_iova);
@@ -218,36 +313,62 @@ tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
 	gmu_wr(ops, TBJ_GMU_AHB_FENCE_RANGE_0, (1u << 31) | (0xau << 18) | 0xa0u);
 	gmu_wr(ops, TBJ_GMU_CM3_CFG, 0x4052u);
 	gmu_wr(ops, TBJ_GMU_HFI_SFR_ADDR, tbj_a619_gmu_chipid(TBJ_A619_CHIP_ID));
+	if (st->log_iova != 0u && st->log_pages > 0u) {
+		gmu_wr(ops, TBJ_GMU_PWR_COL_CP_MSG,
+		    (st->log_iova & 0xfffff000u) | ((st->log_pages - 1u) & 0xffu));
+	}
 	gmu_wr(ops, TBJ_GMU_AO_HOST_INTR_CLR, ~0u);
 	gmu_wr(ops, TBJ_GMU_GMU2HOST_INTR_CLR, ~0u);
+
+	/* Bus/cache setup + idle ctrl + RPMH enable (a6xx_gmu_power_config). */
+	gmu_wr(ops, TBJ_GMU_SYS_BUS_CONFIG, 0x1u);
+	gmu_wr(ops, TBJ_GMU_ICACHE_CONFIG, 0x1u);
+	gmu_wr(ops, TBJ_GMU_DCACHE_CONFIG, 0x1u);
+	gmu_wr(ops, TBJ_GMU_PWR_COL_INTER_FRAME, 0x9c40400u);
+	gmu_wr(ops, TBJ_GMU_RPMH_CTRL, GMU_RPMH_ENABLE_ALL);
 	gmu_mb();
 
-	/* Select init sentinel per Linux a6xx_gmu.c:313-320. */
+	/* Select init sentinel per Linux a6xx_gmu.c:298-305. */
 	uint32_t dtcm_ver = gmu_rd(ops, TBJ_GMU_CM3_DTCM_START + 0xff8u);
 	uint32_t init_mask = (dtcm_ver <= 0x20010004u) ? 0xffffffffu : 0x1ffu;
 	uint32_t init_val  = (dtcm_ver <= 0x20010004u) ? 0xbabefaceu : 0x100u;
 
-	/* Assert reset, clear CP_RESP (a6xx_gmu.c:322-335), then release reset. */
+	/* Assert reset, clear CP_RESP (a6xx_gmu.c:317), then release reset. */
 	gmu_wr(ops, TBJ_GMU_CM3_SYSRESET, 1u);
 	gmu_wr(ops, TBJ_GMU_PWR_COL_CP_RESP, 0u);
 	gmu_mb();
 	gmu_wr(ops, TBJ_GMU_CM3_SYSRESET, 0u);
 	bool init_ok = false;
+	uint32_t init_res = 0u;
 	for (uint32_t i = 0; i < 1000u; i++) {
-		if ((gmu_rd(ops, TBJ_GMU_CM3_FW_INIT_RESULT) & init_mask) == init_val) {
+		init_res = gmu_rd(ops, TBJ_GMU_CM3_FW_INIT_RESULT);
+		if ((init_res & init_mask) == init_val || (init_res & 0x1ffu) == 0x100u) {
 			init_ok = true;
 			break;
 		}
 		ops->delay_us(ops->ctx, 100u);
 	}
+	st->last_init_res = init_res;
+	st->last_intr_info = gmu_rd(ops, TBJ_GMU_GMU2HOST_INTR_INFO);
 	if (!init_ok) {
 		return -11;
 	}
+	st->fw_version = gmu_rd(ops, TBJ_GMU_CORE_FW_VERSION);
+	return 0;
+}
 
-	/* Start HFI state machine. */
+int
+tbj_a619_gmu_hfi_start(struct tbj_a619_gmu_state *st,
+    const struct tbj_a619_gmu_ops *ops)
+{
+	if (st == NULL || ops == NULL || ops->rd32 == NULL ||
+	    ops->wr32 == NULL || ops->delay_us == NULL) {
+		return -1;
+	}
 	gmu_wr(ops, TBJ_GMU_HFI_CTRL_INIT, 1u);
 	for (uint32_t i = 0; i < 500u; i++) {
-		if ((gmu_rd(ops, TBJ_GMU_HFI_CTRL_STATUS) & GMU_HFI_READY_BIT) != 0u) {
+		uint32_t hs = gmu_rd(ops, TBJ_GMU_HFI_CTRL_STATUS);
+		if ((hs & GMU_HFI_READY_BIT) != 0u) {
 			st->fw_version = gmu_rd(ops, TBJ_GMU_CORE_FW_VERSION);
 			return 0;
 		}
@@ -357,26 +478,10 @@ tbj_a619_gmu_gx_power_on(struct tbj_a619_gmu_state *st,
 	if (st == NULL || ops == NULL) {
 		return -1;
 	}
-	uint32_t seq = st->hfi_seq++;
-	uint32_t init_cmd[5] = {
-		TBJ_HFI_HDR(TBJ_HFI_H2F_MSG_INIT, 5u, seq),
-		0u, /* seg_id */
-		0u, /* dbg_buffer_addr */
-		0u, /* dbg_buffer_size */
-		1u, /* GMU_COLD_BOOT */
-	};
-	int rc = tbj_a619_gmu_hfi_send(st, ops, init_cmd, 5u);
-	if (rc != 0) {
-		return rc;
-	}
-	uint32_t err = 0u;
-	rc = tbj_a619_gmu_hfi_poll_ack(st, ops, init_cmd[0], 100000u, &err);
-	if (rc != 0) {
-		return rc;
-	}
 
-	/* Legacy A619 path (a6xx_gmu.c:549-560 & 497-519):
-	 * gfx_rail_on via BOOT_SLUMBER OOB, then manual SPTPRAC enable. */
+	/* Legacy A619 path (Linux a6xx_gmu.c:1049-1056):
+	 * gfx_rail_on via BOOT_SLUMBER OOB, then manual SPTPRAC enable.
+	 * Keep OOB_BOOT_SLUMBER asserted while GPU stays active. */
 	gmu_wr(ops, TBJ_GMU_BOOT_SLUMBER_OPTION, 0u);
 	gmu_wr(ops, TBJ_GMU_GX_VOTE_IDX, gx_vote_idx & 0xffu);
 	gmu_wr(ops, TBJ_GMU_MX_VOTE_IDX, mx_vote_idx & 0xffu);
@@ -385,14 +490,17 @@ tbj_a619_gmu_gx_power_on(struct tbj_a619_gmu_state *st,
 
 	gmu_wr(ops, TBJ_GMU_HOST2GMU_INTR_SET, TBJ_GMU_OOB_BOOT_SLUMBER_SET);
 	bool oob_ok = false;
+	uint32_t info = 0u;
 	for (uint32_t i = 0; i < 400u; i++) {
-		if ((gmu_rd(ops, TBJ_GMU_GMU2HOST_INTR_INFO) & TBJ_GMU_OOB_BOOT_SLUMBER_ACK) != 0u) {
+		info = gmu_rd(ops, TBJ_GMU_GMU2HOST_INTR_INFO);
+		if ((info & TBJ_GMU_OOB_BOOT_SLUMBER_ACK) != 0u) {
 			gmu_wr(ops, TBJ_GMU_GMU2HOST_INTR_CLR, TBJ_GMU_OOB_BOOT_SLUMBER_ACK);
 			oob_ok = true;
 			break;
 		}
 		ops->delay_us(ops->ctx, 50u);
 	}
+	st->last_intr_info = info;
 	if (!oob_ok) {
 		return -29;
 	}
@@ -400,14 +508,15 @@ tbj_a619_gmu_gx_power_on(struct tbj_a619_gmu_state *st,
 	gmu_wr(ops, TBJ_GMU_GX_SPTPRAC_PWR_CTRL, GMU_SPTPRAC_PWR_ENABLE);
 	gmu_mb();
 	/* Poll (pwr & 0x38) == 0x28: GDSC_POWER_ON | GMU_UP, SP_CLOCK_OFF cleared. */
+	uint32_t pwr = 0u;
 	for (uint32_t i = 0; i < 400u; i++) {
-		uint32_t pwr = gmu_rd(ops, TBJ_GMU_SPTPRAC_PWR_CLK_STATUS);
+		pwr = gmu_rd(ops, TBJ_GMU_SPTPRAC_PWR_CLK_STATUS);
 		if ((pwr & GMU_SPTPRAC_ON_MASK) == GMU_SPTPRAC_ON_VAL) {
-			/* a6xx_gmu_clear_oob(BOOT_SLUMBER): write ack bit (1<<30) to HOST2GMU_INTR_SET. */
-			gmu_wr(ops, TBJ_GMU_HOST2GMU_INTR_SET, TBJ_GMU_OOB_BOOT_SLUMBER_ACK);
+			st->last_pwr_st = pwr;
 			return 0;
 		}
 		ops->delay_us(ops->ctx, 50u);
 	}
+	st->last_pwr_st = pwr;
 	return -30;
 }

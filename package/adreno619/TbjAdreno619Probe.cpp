@@ -3,14 +3,17 @@
 // Boot-arg: `tbj-gpu=<stage>`:
 //   1 = strictly read-only probe (GCC/GPUCC/cmd_db/adreno_smmu/GMU/AO counter)
 //   2 = CX power-on + adreno_smmu CBAR writeability check (restores on failure)
-//   3 = full ZAP + GMU + HFI + GX + CP/SQE selftest (requires local /chosen FW)
+//   3 = full Stage 3: SMMU CB0/CB1 + RSCC/PDC + GMU + GX/SPTPRAC + HFI + CP/SQE +
+//       ZAP (PAS_INIT_IMAGE/MEM_SETUP/AUTH_AND_RESET) + CP_MEM_WRITE/CACHE_FLUSH_TS
 //
 // Firmware is NEVER committed to git; Stage 3 reads local-only ADT /chosen props:
 //   tbj607f-gpu-zap-mdt, tbj607f-gpu-zap-b02, tbj607f-gpu-gmu, tbj607f-gpu-sqe.
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
@@ -30,6 +33,17 @@ extern "C" {
 
 namespace {
 
+// Fixed IOVA layout (all < 4 GiB per ADRENO_QUIRK_4GB_VA).
+static constexpr uint64_t kIovaGmuHfi  = 0x40000000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaGmuLog  = 0x40010000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaGpuSqe  = 0x01000000ull; // CB0 (GPU SID 0), <= 64 KiB
+static constexpr uint64_t kIovaGpuRb   = 0x01020000ull; // CB0 (GPU SID 0), 32 KiB
+static constexpr uint64_t kIovaGpuRptr = 0x01030000ull; // CB0 (GPU SID 0), 4 KiB
+static constexpr uint64_t kPaMask36Bit = 0x0000000ffffff000ull; // < 64 GiB (TCR2 PASIZE=36)
+static constexpr uint32_t kPtPoolPages = 24u;
+static constexpr uint32_t kGmuLogPages = 4u;
+static constexpr uint32_t kSelftestSentinel = 0x6190c0deu;
+
 struct Region {
     IOMemoryMap *keep;
     uint64_t phys;
@@ -37,8 +51,17 @@ struct Region {
     uintptr_t va;
 };
 
+struct DmaBuf {
+    IOBufferMemoryDescriptor *desc;
+    uint8_t *va;
+    uint64_t phys;
+    size_t size;
+};
+
 struct ProbeState {
-    Region gcc, gpucc, gpu, smmu, cmdDb;
+    Region gcc, gpucc, gpu, smmu, cmdDb, pdc, pdcSeq;
+    DmaBuf ptPool, hfiBuf, gmuLogBuf, zapMeta, sqeBuf, rbBuf, rptrBuf;
+    uint32_t ptNext = 0;
     struct tbj_a619_power_snapshot pwr;
     struct tbj_a619_smmu_info smmuInfo;
     uint32_t gmuFwVer = 0, gmuInitRes = 0, gmuHfiSt = 0;
@@ -56,6 +79,28 @@ void gpuLog(const char *msg) {
     }
 }
 
+void cleanToPoc(const void *addr, size_t len) {
+    if (!addr || !len) return;
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    size_t line = 4u << ((ctr >> 16) & 0xfu);
+    uintptr_t p = reinterpret_cast<uintptr_t>(addr) & ~(line - 1u);
+    uintptr_t end = reinterpret_cast<uintptr_t>(addr) + len;
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (; p < end; p += line) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void dcacheCleanCb(void *, const void *addr, size_t len) {
+    cleanToPoc(addr, len);
+}
+
+void dcacheInvCb(void *, void *addr, size_t len) {
+    cleanToPoc(addr, len);
+}
+
 void releaseRegion(Region &r) {
     if (r.keep) {
         r.keep->release();
@@ -66,8 +111,56 @@ void releaseRegion(Region &r) {
     r.va = 0;
 }
 
-void freeProbeState(ProbeState *s) {
+bool allocDma(size_t bytes, DmaBuf &b, uint64_t mask = kPaMask36Bit) {
+    size_t aligned = (bytes + 0xfffu) & ~static_cast<size_t>(0xfffu);
+    b.desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        aligned, mask);
+    if (!b.desc) return false;
+    if (b.desc->prepare() != kIOReturnSuccess) {
+        b.desc->release();
+        b.desc = nullptr;
+        return false;
+    }
+    IOByteCount segLen = 0;
+    b.phys = b.desc->getPhysicalSegment(0, &segLen);
+    b.va = static_cast<uint8_t *>(b.desc->getBytesNoCopy());
+    b.size = aligned;
+    if (!b.va || !b.phys || (b.phys & 0xfffu) != 0u || segLen < aligned) {
+        b.desc->complete();
+        b.desc->release();
+        b = {};
+        return false;
+    }
+    memset(b.va, 0, aligned);
+    cleanToPoc(b.va, aligned);
+    return true;
+}
+
+void freeDma(DmaBuf &b) {
+    if (b.desc) {
+        b.desc->complete();
+        b.desc->release();
+    }
+    b = {};
+}
+
+void freeProbeState(ProbeState *s, bool keepZapMeta = false) {
     if (!s) return;
+    freeDma(s->rptrBuf);
+    freeDma(s->rbBuf);
+    freeDma(s->sqeBuf);
+    // Keep zapMeta allocated if TZ may hold protection on the metadata page.
+    if (!keepZapMeta) {
+        freeDma(s->zapMeta);
+    }
+    freeDma(s->gmuLogBuf);
+    freeDma(s->hfiBuf);
+    freeDma(s->ptPool);
+    releaseRegion(s->pdcSeq);
+    releaseRegion(s->pdc);
     releaseRegion(s->gcc);
     releaseRegion(s->gpucc);
     releaseRegion(s->gpu);
@@ -90,7 +183,7 @@ bool mapMmio(uint64_t phys, uint64_t size, Region &r, bool cacheable = false) {
 }
 
 uintptr_t resolveVa(const ProbeState *s, uint64_t phys) {
-    const Region *regs[] = { &s->gcc, &s->gpucc, &s->gpu, &s->smmu };
+    const Region *regs[] = { &s->gcc, &s->gpucc, &s->gpu, &s->smmu, &s->pdc, &s->pdcSeq };
     for (const Region *r : regs) {
         if (r->va && phys >= r->phys && (phys - r->phys) + 4u <= r->size) {
             return r->va + static_cast<uintptr_t>(phys - r->phys);
@@ -120,6 +213,22 @@ void mmioDelayUs(void *, uint32_t us) {
     IODelay(us);
 }
 
+void *allocPtPage(void *ctx, uint64_t *physOut) {
+    ProbeState *s = static_cast<ProbeState *>(ctx);
+    if (!s || !s->ptPool.va || s->ptNext >= kPtPoolPages) return nullptr;
+    uint32_t off = s->ptNext++ * 4096u;
+    if (physOut) *physOut = s->ptPool.phys + off;
+    return s->ptPool.va + off;
+}
+
+void *ptPhysToVirt(void *ctx, uint64_t phys) {
+    ProbeState *s = static_cast<ProbeState *>(ctx);
+    if (!s || !s->ptPool.va || phys < s->ptPool.phys) return nullptr;
+    uint64_t off = phys - s->ptPool.phys;
+    if (off >= s->ptPool.size) return nullptr;
+    return s->ptPool.va + off;
+}
+
 bool readChosenBlob(IORegistryEntry *chosen, const char *name,
     const void **bytesOut, size_t *lenOut) {
     *bytesOut = nullptr;
@@ -132,19 +241,155 @@ bool readChosenBlob(IORegistryEntry *chosen, const char *name,
     return *bytesOut != nullptr;
 }
 
+// QCOM SCM SMC with ARM_SMCCC_QUIRK_QCOM_A6 (x0==1 interrupted retry loop).
 int smcArm64(void *, uint64_t fnid, uint64_t arginfo,
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res0) {
-    register uint64_t x0 __asm__("x0") = fnid;
-    register uint64_t x1 __asm__("x1") = arginfo;
-    register uint64_t x2 __asm__("x2") = a0;
-    register uint64_t x3 __asm__("x3") = a1;
-    register uint64_t x4 __asm__("x4") = a2;
-    __asm__ volatile("smc #0"
-        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
-        :
-        : "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-    if (res0) *res0 = x1;
-    return static_cast<int>(static_cast<int64_t>(x0));
+    uint64_t callId = fnid;
+    uint64_t x6 = 0;
+    for (unsigned tries = 0; tries < 64; tries++) {
+        register uint64_t x0 __asm__("x0") = callId;
+        register uint64_t x1 __asm__("x1") = arginfo;
+        register uint64_t x2 __asm__("x2") = a0;
+        register uint64_t x3 __asm__("x3") = a1;
+        register uint64_t x4 __asm__("x4") = a2;
+        register uint64_t x5 __asm__("x5") = 0;
+        register uint64_t rx6 __asm__("x6") = x6;
+        __asm__ volatile("smc #0"
+            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(rx6)
+            :
+            : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+        if (x0 == 1ull) { // QCOM_SCM_INTERRUPTED
+            callId = 1ull;
+            x6 = rx6;
+            continue;
+        }
+        if (res0) *res0 = x1;
+        return static_cast<int>(static_cast<int64_t>(x0));
+    }
+    if (res0) *res0 = 0;
+    return -100;
+}
+
+void zapCopyToPhys(void *ctx, uint64_t dstPhys, const void *src, size_t len) {
+    ProbeState *s = static_cast<ProbeState *>(ctx);
+    if (!src || !len) return;
+    if (s && s->zapMeta.va && dstPhys >= s->zapMeta.phys &&
+        (dstPhys - s->zapMeta.phys) + len <= s->zapMeta.size) {
+        uint8_t *dst = s->zapMeta.va + (dstPhys - s->zapMeta.phys);
+        memcpy(dst, src, len);
+        cleanToPoc(dst, len);
+        return;
+    }
+    // Carveout (pil_gpu_mem @ 0xf0d00000): map WC, copy, barrier, then unmap
+    // BEFORE TrustZone takes ownership (avoids speculative CPU access / XPU fault).
+    IODeviceMemory *m = IODeviceMemory::withRange(TBJ_PIL_GPU_MEM_BASE, TBJ_PIL_GPU_MEM_SIZE);
+    if (!m) return;
+    IOMemoryMap *map = m->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    m->release();
+    if (!map) return;
+    if (dstPhys >= TBJ_PIL_GPU_MEM_BASE &&
+        (dstPhys - TBJ_PIL_GPU_MEM_BASE) + len <= TBJ_PIL_GPU_MEM_SIZE) {
+        volatile uint8_t *dst = reinterpret_cast<volatile uint8_t *>(
+            map->getVirtualAddress() + (dstPhys - TBJ_PIL_GPU_MEM_BASE));
+        const uint8_t *sb = static_cast<const uint8_t *>(src);
+        for (size_t i = 0; i < len; i++) dst[i] = sb[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    map->release();
+}
+
+void zapZeroPhys(void *, uint64_t dstPhys, size_t len) {
+    if (dstPhys != TBJ_PIL_GPU_MEM_BASE || len > TBJ_PIL_GPU_MEM_SIZE) return;
+    IODeviceMemory *m = IODeviceMemory::withRange(TBJ_PIL_GPU_MEM_BASE, TBJ_PIL_GPU_MEM_SIZE);
+    if (!m) return;
+    IOMemoryMap *map = m->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    m->release();
+    if (!map) return;
+    volatile uint8_t *dst = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    for (size_t i = 0; i < len; i++) dst[i] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    map->release();
+}
+
+// Parse cmd-db aux data (u16 ARC level array) matching Linux cmd-db.c.
+const uint16_t *cmdDbAux(const void *base, size_t sz, const char *name, uint16_t *cntOut) {
+    *cntOut = 0;
+    if (!base || sz < 0x80u) return nullptr;
+    const uint8_t *raw = static_cast<const uint8_t *>(base);
+    if (raw[4] != 0xdbu || raw[5] != 0x30u || raw[6] != 0x03u || raw[7] != 0x0cu) return nullptr;
+    uint8_t key[8] = {};
+    for (size_t i = 0; i < 8 && name[i]; i++) key[i] = static_cast<uint8_t>(name[i]);
+    const size_t dataBase = 8u + 8u * 16u + 8u; // sizeof(tbj_cmddb_hdr) = 144
+    for (size_t r = 0; r < 8u; r++) {
+        const uint8_t *rh = raw + 8u + r * 16u;
+        uint16_t slv = static_cast<uint16_t>(rh[0] | (rh[1] << 8));
+        uint16_t hOff = static_cast<uint16_t>(rh[2] | (rh[3] << 8));
+        uint16_t dOff = static_cast<uint16_t>(rh[4] | (rh[5] << 8));
+        uint16_t cnt = static_cast<uint16_t>(rh[6] | (rh[7] << 8));
+        if (!slv || !cnt) continue;
+        size_t entBase = dataBase + hOff;
+        if (entBase + static_cast<size_t>(cnt) * 24u > sz) continue;
+        for (uint16_t i = 0; i < cnt; i++) {
+            const uint8_t *e = raw + entBase + static_cast<size_t>(i) * 24u;
+            if (memcmp(e, key, 8) == 0) {
+                uint16_t len = static_cast<uint16_t>(e[20] | (e[21] << 8));
+                uint16_t off = static_cast<uint16_t>(e[22] | (e[23] << 8));
+                size_t auxAt = dataBase + dOff + off;
+                if (auxAt + len <= sz && len >= 2u) {
+                    *cntOut = static_cast<uint16_t>(len / 2u);
+                    return reinterpret_cast<const uint16_t *>(raw + auxAt);
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+void pickArcVotes(const void *cmdDbBase, size_t cmdDbSz, uint32_t targetLvl,
+    uint32_t *gxIdx, uint32_t *mxIdx, char *line, size_t cap) {
+    *gxIdx = 0;
+    *mxIdx = 0;
+    uint16_t gxCnt = 0, mxCnt = 0;
+    const uint16_t *gx = cmdDbAux(cmdDbBase, cmdDbSz, "gfx.lvl", &gxCnt);
+    const uint16_t *mx = cmdDbAux(cmdDbBase, cmdDbSz, "mx.lvl", &mxCnt);
+    uint16_t gxVal = 0;
+    if (gx && gxCnt) {
+        for (uint16_t i = 0; i < gxCnt; i++) {
+            if (gx[i] >= targetLvl) { *gxIdx = i; gxVal = gx[i]; break; }
+            if (gx[i]) { *gxIdx = i; gxVal = gx[i]; }
+        }
+    }
+    if (mx && mxCnt && gxVal) {
+        for (uint16_t i = 0; i < mxCnt; i++) {
+            if (mx[i] >= gxVal) { *mxIdx = i; break; }
+            if (mx[i]) { *mxIdx = i; }
+        }
+    }
+    snprintf(line, cap, "tbj-gpu: s3 arc lvl=%u gx_cnt=%u mx_cnt=%u gx_idx=%u(%u) mx_idx=%u",
+        targetLvl, gxCnt, mxCnt, *gxIdx, gxVal, *mxIdx);
+}
+
+int mapRange4k(const struct tbj_a619_smmu_ops *ops, struct tbj_a619_smmu_domain *dom,
+    uint64_t iova, uint64_t phys, size_t bytes, bool ro) {
+    size_t pages = (bytes + 0xfffu) >> 12;
+    for (size_t i = 0; i < pages; i++) {
+        int rc = tbj_a619_smmu_map_4k(ops, dom, iova + (i << 12), phys + (i << 12), ro, false);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+void logSmmuFaults(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info, const char *tag) {
+    char line[128];
+    uint64_t f0 = 0, f1 = 0;
+    uint32_t s0 = 0, s1 = 0;
+    uint32_t r0 = tbj_a619_smmu_read_clear_faults(ops, info, 0u, &f0, &s0);
+    uint32_t r1 = tbj_a619_smmu_read_clear_faults(ops, info, 1u, &f1, &s1);
+    snprintf(line, sizeof(line), "tbj-gpu: %s smmu cb0=%#x/%#llx/%#x cb1=%#x/%#llx/%#x",
+        tag, r0, static_cast<unsigned long long>(f0), s0,
+        r1, static_cast<unsigned long long>(f1), s1);
+    gpuLog(line);
 }
 
 void gpuProbeThread(void *, wait_result_t) {
@@ -155,7 +400,7 @@ void gpuProbeThread(void *, wait_result_t) {
         return;
     }
 
-    char line[128];
+    char line[160];
     if (!mapMmio(TBJ_GCC_BASE, TBJ_GCC_SIZE, s->gcc) ||
         !mapMmio(TBJ_GPUCC_BASE, TBJ_GPUCC_SIZE, s->gpucc) ||
         !mapMmio(TBJ_GPU_BASE, TBJ_GPU_SIZE + 0x60000u, s->gpu) ||
@@ -167,9 +412,15 @@ void gpuProbeThread(void *, wait_result_t) {
     (void)mapMmio(TBJ_CMD_DB_BASE, TBJ_CMD_DB_SIZE, s->cmdDb, true);
 
     struct tbj_a619_power_ops pwrOps = { mmioRd32, mmioWr32, mmioDelayUs, nullptr, s };
-    struct tbj_a619_smmu_ops smmuOps = { mmioRd32, mmioWr32, mmioWr64, mmioDelayUs, nullptr, nullptr, nullptr, s };
-    struct tbj_a619_gmu_ops gmuOps = { mmioRd32, mmioWr32, mmioDelayUs, nullptr, nullptr, s };
-    struct tbj_a619_cp_ops cpOps = { mmioRd32, mmioWr32, mmioDelayUs, nullptr, nullptr, s };
+    struct tbj_a619_smmu_ops smmuOps = {
+        mmioRd32, mmioWr32, mmioWr64, mmioDelayUs, allocPtPage, ptPhysToVirt, dcacheCleanCb, s
+    };
+    struct tbj_a619_gmu_ops gmuOps = {
+        mmioRd32, mmioWr32, mmioDelayUs, dcacheCleanCb, dcacheInvCb, s
+    };
+    struct tbj_a619_cp_ops cpOps = {
+        mmioRd32, mmioWr32, mmioDelayUs, dcacheCleanCb, dcacheInvCb, s
+    };
 
     // Stage 1: strictly read-only handoff probe.
     tbj_a619_power_probe(&pwrOps,
@@ -210,25 +461,6 @@ void gpuProbeThread(void *, wait_result_t) {
     snprintf(line, sizeof(line), "tbj-gpu: s2 power_enable_cx rc=%d", rc);
     gpuLog(line);
     if (rc != 0) {
-        snprintf(line, sizeof(line),
-            "tbj-gpu: s2 dump snoc=%#x memnoc=%#x axi=%#x cx=%#x hw=%#x rcg=%#x gmu=%#x",
-            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_GPU_SNOC_DVM_GFX_CBCR),
-            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_GPU_MEMNOC_GFX_CBCR),
-            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_DDRSS_GPU_AXI_CBCR),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GDSCR),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GDS_HW_CTRL),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_GMU_CMD_RCGR),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GMU_CBCR));
-        gpuLog(line);
-        snprintf(line, sizeof(line),
-            "tbj-gpu: s2 pll0 m=%#x st=%#x op=%#x pll1 m=%#x st=%#x op=%#x",
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x00u),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x24u),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x2cu),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x00u),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x24u),
-            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x2cu));
-        gpuLog(line);
         s->lastErr = rc;
         freeProbeState(s);
         return;
@@ -261,17 +493,196 @@ void gpuProbeThread(void *, wait_result_t) {
         return;
     }
 
-    uint64_t r64 = 0, r32 = 0;
-    int s64 = smcArm64(s, 0x42000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &r64);
-    int s32 = smcArm64(s, 0x02000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &r32);
-    bool pasOk = (s64 == 0 && r64 != 0u) || (s32 == 0 && r32 != 0u);
+    // 3a: Map PDC + PDC_SEQ for A619 RPMH init and log pre-init state.
+    if (!mapMmio(TBJ_GMU_PDC_BASE, TBJ_GMU_PDC_SIZE, s->pdc) ||
+        !mapMmio(TBJ_GMU_PDC_SEQ_BASE, TBJ_GMU_PDC_SEQ_SIZE, s->pdcSeq)) {
+        gpuLog("tbj-gpu: s3 pdc MMIO map failed");
+        freeProbeState(s);
+        return;
+    }
     snprintf(line, sizeof(line),
-        "tbj-gpu: s3 fw=%zu/%zu/%zu/%zu pas=%d s64=%d/%#llx s32=%d/%#llx",
-        zapMdtLen, zapB02Len, gmuFwLen, sqeFwLen, pasOk ? 1 : 0,
-        s64, static_cast<unsigned long long>(r64),
-        s32, static_cast<unsigned long long>(r32));
+        "tbj-gpu: s3 fw=%zu/%zu/%zu/%zu pdc_en=%#x rscc_seq0=%#x rscc_ack=%#x",
+        zapMdtLen, zapB02Len, gmuFwLen, sqeFwLen,
+        mmioRd32(s, TBJ_GMU_PDC_BASE + (TBJ_PDC_GPU_ENABLE_PDC << 2)),
+        mmioRd32(s, TBJ_GMU_RSCC_BASE + (TBJ_RSCC_SEQ_MEM_0_DRV0 << 2)),
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_GMU_RSCC_CONTROL_ACK << 2)));
     gpuLog(line);
-    freeProbeState(s);
+
+    // 3b: Diagnostic TZ SCM probe (non-blocking — proceeds straight to bring-up).
+    uint64_t rA = 0, rB = 0, rC = 0, rD = 0;
+    int sA = smcArm64(s, 0xc2000601u, 1u, 0x0201u, 0u, 0u, &rA);
+    int sB = smcArm64(s, 0x42000601u, 1u, 0x0201u, 0u, 0u, &rB);
+    int sC = smcArm64(s, 0xc2000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &rC);
+    int sD = smcArm64(s, 0x42000207u, 1u, 1u, 0u, 0u, &rD);
+    snprintf(line, sizeof(line),
+        "tbj-gpu: s3 scm avail(c2)=%d/%#llx avail(42)=%d/%#llx pas13(c2)=%d/%#llx pas1(42)=%d/%#llx",
+        sA, static_cast<unsigned long long>(rA), sB, static_cast<unsigned long long>(rB),
+        sC, static_cast<unsigned long long>(rC), sD, static_cast<unsigned long long>(rD));
+    gpuLog(line);
+
+    // 3c: Allocate physically contiguous 4K-aligned DMA buffers (< 36-bit PA).
+    if (!allocDma(kPtPoolPages * 4096u, s->ptPool) ||
+        !allocDma(TBJ_A619_HFI_BUF_BYTES, s->hfiBuf) ||
+        !allocDma(kGmuLogPages * 4096u, s->gmuLogBuf) ||
+        !allocDma(0x4000u, s->zapMeta) ||
+        !allocDma(0x10000u, s->sqeBuf) ||
+        !allocDma(TBJ_A619_RB_BYTES, s->rbBuf) ||
+        !allocDma(4096u, s->rptrBuf)) {
+        gpuLog("tbj-gpu: s3 DMA alloc failed");
+        freeProbeState(s);
+        return;
+    }
+    if (sqeFwLen > s->sqeBuf.size) {
+        gpuLog("tbj-gpu: s3 sqeFw too large");
+        freeProbeState(s);
+        return;
+    }
+    memcpy(s->sqeBuf.va, sqeFw, sqeFwLen);
+    cleanToPoc(s->sqeBuf.va, s->sqeBuf.size);
+    snprintf(line, sizeof(line), "tbj-gpu: s3 dma pt=%#llx hfi=%#llx meta=%#llx sqe=%#llx",
+        static_cast<unsigned long long>(s->ptPool.phys),
+        static_cast<unsigned long long>(s->hfiBuf.phys),
+        static_cast<unsigned long long>(s->zapMeta.phys),
+        static_cast<unsigned long long>(s->sqeBuf.phys));
+    gpuLog(line);
+
+    // 3d: Attach adreno_smmu CB1 (GMU SID 5) and CB0 (GPU SID 0).
+    struct tbj_a619_smmu_domain domGmu = {}, domGpu = {};
+    int rGmuDom = tbj_a619_smmu_domain_init(&smmuOps, &domGmu, 1u, 1u, TBJ_ADRENO_SMMU_SID_GMU);
+    int rGpuDom = tbj_a619_smmu_domain_init(&smmuOps, &domGpu, 0u, 0u, TBJ_ADRENO_SMMU_SID_GPU);
+    if (rGmuDom == 0) {
+        rGmuDom = mapRange4k(&smmuOps, &domGmu, kIovaGmuHfi, s->hfiBuf.phys, TBJ_A619_HFI_BUF_BYTES, false);
+        if (rGmuDom == 0)
+            rGmuDom = mapRange4k(&smmuOps, &domGmu, kIovaGmuLog, s->gmuLogBuf.phys, kGmuLogPages * 4096u, false);
+        if (rGmuDom == 0)
+            rGmuDom = tbj_a619_smmu_attach(&smmuOps, &s->smmuInfo, &domGmu);
+    }
+    if (rGpuDom == 0) {
+        rGpuDom = mapRange4k(&smmuOps, &domGpu, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
+        if (rGpuDom == 0)
+            rGpuDom = mapRange4k(&smmuOps, &domGpu, kIovaGpuRb, s->rbBuf.phys, TBJ_A619_RB_BYTES, false);
+        if (rGpuDom == 0)
+            rGpuDom = mapRange4k(&smmuOps, &domGpu, kIovaGpuRptr, s->rptrBuf.phys, 4096u, false);
+        if (rGpuDom == 0)
+            rGpuDom = tbj_a619_smmu_attach(&smmuOps, &s->smmuInfo, &domGpu);
+    }
+    snprintf(line, sizeof(line), "tbj-gpu: s3 smmu attach gmu=%d gpu=%d pt_used=%u",
+        rGmuDom, rGpuDom, s->ptNext);
+    gpuLog(line);
+    if (rGmuDom != 0 || rGpuDom != 0) {
+        freeProbeState(s);
+        return;
+    }
+
+    // Keep DMA buffers and SMMU mappings pinned once hardware contexts are attached.
+    // (Prevents OS reuse while GMU/CP/TZ may reference these pages.)
+    static ProbeState *gLiveProbe = nullptr;
+    gLiveProbe = s;
+
+    // 3e: Pick real ARC vote indices from cmd-db (start at safe low level 64 = 253 MHz).
+    uint32_t gxIdx = 0, mxIdx = 0;
+    pickArcVotes(reinterpret_cast<const void *>(s->cmdDb.va), static_cast<size_t>(s->cmdDb.size),
+        64u, &gxIdx, &mxIdx, line, sizeof(line));
+    gpuLog(line);
+
+    // 3f: A619 RPMH/RSCC/PDC init + HFI table + load a619_gmu.bin + start CM3 + GX + HFI.
+    struct tbj_a619_gmu_state gmuSt = {};
+    tbj_a619_gmu_rpmh_init(&gmuOps);
+    rc = tbj_a619_gmu_hfi_init(&gmuSt, &gmuOps, s->hfiBuf.va, s->hfiBuf.size,
+        static_cast<uint32_t>(kIovaGmuHfi));
+    gmuSt.log_iova = static_cast<uint32_t>(kIovaGmuLog);
+    gmuSt.log_pages = kGmuLogPages;
+    uint32_t gmuVerPre = 0;
+    if (rc == 0) {
+        rc = tbj_a619_gmu_load_fw(&gmuOps, gmuFw, gmuFwLen, &gmuVerPre);
+    }
+    snprintf(line, sizeof(line), "tbj-gpu: s3 gmu load rc=%d ver_pre=%#x", rc, gmuVerPre);
+    gpuLog(line);
+    if (rc != 0) {
+        logSmmuFaults(&smmuOps, &s->smmuInfo, "gmu_load");
+        return;
+    }
+
+    rc = tbj_a619_gmu_start(&gmuSt, &gmuOps);
+    snprintf(line, sizeof(line), "tbj-gpu: s3 gmu start rc=%d init=%#x intr=%#x ver=%#x",
+        rc, gmuSt.last_init_res, gmuSt.last_intr_info, gmuSt.fw_version);
+    gpuLog(line);
+    if (rc != 0) {
+        logSmmuFaults(&smmuOps, &s->smmuInfo, "gmu_start");
+        return;
+    }
+
+    rc = tbj_a619_gmu_gx_power_on(&gmuSt, &gmuOps, gxIdx, mxIdx);
+    snprintf(line, sizeof(line), "tbj-gpu: s3 gx_on rc=%d intr=%#x pwr=%#x",
+        rc, gmuSt.last_intr_info, gmuSt.last_pwr_st);
+    gpuLog(line);
+    if (rc != 0) {
+        logSmmuFaults(&smmuOps, &s->smmuInfo, "gx_on");
+        return;
+    }
+
+    int hfiRc = tbj_a619_gmu_hfi_start(&gmuSt, &gmuOps);
+    uint32_t hfiErr = 0;
+    if (hfiRc == 0) {
+        uint32_t seq = gmuSt.hfi_seq++;
+        uint32_t initCmd[5] = { TBJ_HFI_HDR(TBJ_HFI_H2F_MSG_INIT, 5u, seq), 0u, 0u, 0u, 1u };
+        int sRc = tbj_a619_gmu_hfi_send(&gmuSt, &gmuOps, initCmd, 5u);
+        if (sRc == 0) sRc = tbj_a619_gmu_hfi_poll_ack(&gmuSt, &gmuOps, initCmd[0], 100000u, &hfiErr);
+        hfiRc = sRc;
+    }
+    snprintf(line, sizeof(line), "tbj-gpu: s3 hfi rc=%d err=%#x ver=%#x",
+        hfiRc, hfiErr, gmuSt.fw_version);
+    gpuLog(line);
+
+    // 3g: A619 GPU hardware init + SQE/RB0 + CP_ME_INIT.
+    tbj_a619_cp_hw_init_a619(&cpOps);
+    struct tbj_a619_cp_state cpSt = {};
+    rc = tbj_a619_cp_init(&cpSt, &cpOps,
+        reinterpret_cast<uint32_t *>(s->rbBuf.va), kIovaGpuRb,
+        reinterpret_cast<uint32_t *>(s->rptrBuf.va), kIovaGpuRptr,
+        kIovaGpuSqe);
+    if (rc == 0) {
+        rc = tbj_a619_cp_me_init(&cpSt, &cpOps, 100000u);
+    }
+    snprintf(line, sizeof(line), "tbj-gpu: s3 cp_me_init rc=%d rptr=%u wptr=%u rbbm=%#x int=%#x",
+        rc, mmioRd32(s, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)), cpSt.wptr,
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)),
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)));
+    gpuLog(line);
+    if (rc != 0) {
+        logSmmuFaults(&smmuOps, &s->smmuInfo, "cp_me_init");
+        return;
+    }
+
+    // 3h: ZAP shader authentication + CP_SET_SECURE_MODE(0).
+    struct tbj_a619_zap_ops zapOps = { smcArm64, zapCopyToPhys, zapZeroPhys, s };
+    struct tbj_a619_zap_result zapRes = {};
+    int zRc = tbj_a619_zap_load_and_auth(&zapOps, s->zapMeta.phys,
+        zapMdt, zapMdtLen, zapB02, zapB02Len, &zapRes);
+    snprintf(line, sizeof(line), "tbj-gpu: s3 zap rc=%d step=%d smc=%d tz=%#llx segs=%u span=%#llx",
+        zRc, zapRes.step, zapRes.smc_rc, static_cast<unsigned long long>(zapRes.tz_res0),
+        zapRes.loadable, static_cast<unsigned long long>(zapRes.span_bytes));
+    gpuLog(line);
+    if (zRc == 0) {
+        int smRc = tbj_a619_cp_set_secure_mode(&cpSt, &cpOps, 0u, 100000u);
+        snprintf(line, sizeof(line), "tbj-gpu: s3 set_secure_mode rc=%d rptr=%u wptr=%u",
+            smRc, mmioRd32(s, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)), cpSt.wptr);
+        gpuLog(line);
+    }
+
+    // 3i: Phase 1 live selftest (CP_NOP + CP_MEM_WRITE + WFI + CACHE_FLUSH_TS).
+    int stRc = tbj_a619_cp_selftest(&cpSt, &cpOps, kSelftestSentinel, 200000u);
+    uint32_t *sh = reinterpret_cast<uint32_t *>(s->rptrBuf.va);
+    snprintf(line, sizeof(line),
+        "tbj-gpu: s3 SELFTEST rc=%d rptr=%u/%u sh=%#x/%#x/%#x rbbm=%#x int=%#x",
+        stRc, mmioRd32(s, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)), cpSt.wptr,
+        sh[0], sh[1], sh[2],
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)),
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)));
+    gpuLog(line);
+    logSmmuFaults(&smmuOps, &s->smmuInfo, "selftest");
+    s->stageDone = (stRc == 0) ? 3 : 2;
+    (void)gLiveProbe;
 }
 
 } // namespace

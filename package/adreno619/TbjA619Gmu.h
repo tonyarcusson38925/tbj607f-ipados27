@@ -42,6 +42,7 @@ extern "C" {
 #define TBJ_GMU_PWR_COL_KEEPALIVE       0x1f8c3u
 #define TBJ_GMU_SPTPRAC_PWR_CLK_STATUS  0x1f8d0u
 #define TBJ_GMU_RPMH_CTRL               0x1f8e8u
+#define TBJ_GMU_PWR_COL_CP_MSG          0x1f900u
 #define TBJ_GMU_PWR_COL_CP_RESP         0x1f901u
 #define TBJ_GMU_HFI_CTRL_STATUS         0x1f980u
 #define TBJ_GMU_HFI_SFR_ADDR            0x1f982u
@@ -60,6 +61,36 @@ extern "C" {
 #define TBJ_GMU_RSCC_CONTROL_ACK        0x23b08u
 #define TBJ_GMU_AO_AHB_FENCE_CTRL       0x23b10u
 #define TBJ_GMU_AHB_FENCE_RANGE_0       0x23b11u
+
+/* RSCC dword offsets relative to TBJ_GMU_RSCC_BASE (TBJ_GMU_BASE + 0x23000) */
+#define TBJ_GMU_RSCC_BASE               (TBJ_GMU_BASE + 0x23000ull)
+#define TBJ_RSCC_STATUS0_DRV0           0x0004u
+#define TBJ_RSCC_PDC_SEQ_START_ADDR     0x0008u
+#define TBJ_RSCC_PDC_MATCH_VALUE_LO     0x0009u
+#define TBJ_RSCC_PDC_MATCH_VALUE_HI     0x000au
+#define TBJ_RSCC_PDC_SLAVE_ID_DRV0      0x000bu
+#define TBJ_RSCC_HIDDEN_TCS_CMD0_ADDR   0x000du
+#define TBJ_RSCC_HIDDEN_TCS_CMD0_DATA   0x000eu
+#define TBJ_RSCC_OVERRIDE_START_ADDR    0x0100u
+#define TBJ_RSCC_SEQ_BUSY_DRV0          0x0101u
+#define TBJ_RSCC_SEQ_MEM_0_DRV0         0x0180u
+
+/* PDC dword offsets relative to TBJ_GMU_PDC_BASE (0x0b290000) / PDC_SEQ (0x0b490000) */
+#define TBJ_PDC_GPU_ENABLE_PDC          0x1140u
+#define TBJ_PDC_GPU_SEQ_START_ADDR      0x1148u
+#define TBJ_PDC_GPU_TCS1_CONTROL        0x1572u
+#define TBJ_PDC_GPU_TCS1_CMD_EN_BANK    0x1573u
+#define TBJ_PDC_GPU_TCS1_CMD_WAIT_BANK  0x1574u
+#define TBJ_PDC_GPU_TCS1_CMD0_MSGID     0x1575u
+#define TBJ_PDC_GPU_TCS1_CMD0_ADDR      0x1576u
+#define TBJ_PDC_GPU_TCS1_CMD0_DATA      0x1577u
+#define TBJ_PDC_GPU_TCS3_CONTROL        0x15d6u
+#define TBJ_PDC_GPU_TCS3_CMD_EN_BANK    0x15d7u
+#define TBJ_PDC_GPU_TCS3_CMD_WAIT_BANK  0x15d8u
+#define TBJ_PDC_GPU_TCS3_CMD0_MSGID     0x15d9u
+#define TBJ_PDC_GPU_TCS3_CMD0_ADDR      0x15dau
+#define TBJ_PDC_GPU_TCS3_CMD0_DATA      0x15dbu
+#define TBJ_PDC_GPU_SEQ_MEM_0           0x0000u
 
 /* GMU firmware limits: A619 (ADRENO_6XX_GEN1) uses legacy flat CM3 image <= 32 KiB */
 #define TBJ_GMU_ITCM_ADDR               0x00000000u
@@ -128,6 +159,11 @@ struct tbj_a619_gmu_ops {
 struct tbj_a619_gmu_state {
 	uint32_t fw_version;
 	uint32_t hfi_seq;
+	uint32_t log_iova;      /* 4K-aligned 32-bit GMU log buffer IOVA in CB1 */
+	uint32_t log_pages;     /* size of log buffer in 4K pages (0 = unset) */
+	uint32_t last_init_res; /* diagnostic CM3_FW_INIT_RESULT readback */
+	uint32_t last_intr_info;/* diagnostic GMU2HOST_INTR_INFO readback */
+	uint32_t last_pwr_st;   /* diagnostic SPTPRAC_PWR_CLK_STATUS readback */
 	void *hfi_virt;         /* coherent/cleaned buffer >= TBJ_A619_HFI_BUF_BYTES */
 	uint32_t hfi_iova;      /* 32-bit GMU IOVA inside adreno_smmu CB1 (SID 5) */
 	struct tbj_hfi_qhdr *cmd_hdr;
@@ -158,8 +194,19 @@ int tbj_a619_gmu_hfi_init(struct tbj_a619_gmu_state *st,
     const struct tbj_a619_gmu_ops *ops, void *hfi_virt, size_t hfi_bytes,
     uint32_t hfi_iova);
 
-/* Cold-boot GMU CM3, wait for FW_INIT_RESULT and HFI_CTRL_STATUS ready. */
+/* Initialize A619 RSCC + PDC sequencer tables (Linux a6xx_gmu.c:692-776). */
+void tbj_a619_gmu_rpmh_init(const struct tbj_a619_gmu_ops *ops);
+
+/* Cold-boot GMU CM3, wait for FW_INIT_RESULT, power GX/SPTPRAC, then start HFI. */
 int tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
+    const struct tbj_a619_gmu_ops *ops);
+
+/* Bring GX rail online via OOB_BOOT_SLUMBER + SPTPRAC (kept active, legacy A619 order). */
+int tbj_a619_gmu_gx_power_on(struct tbj_a619_gmu_state *st,
+    const struct tbj_a619_gmu_ops *ops, uint32_t gx_vote_idx, uint32_t mx_vote_idx);
+
+/* Start HFI state machine (HFI_CTRL_INIT=1) after GX/SPTPRAC is up. */
+int tbj_a619_gmu_hfi_start(struct tbj_a619_gmu_state *st,
     const struct tbj_a619_gmu_ops *ops);
 
 /* Push an HFI message to HFI_COMMAND_QUEUE and ring HOST2GMU_INTR_SET. */
@@ -170,10 +217,6 @@ int tbj_a619_gmu_hfi_send(struct tbj_a619_gmu_state *st,
 int tbj_a619_gmu_hfi_poll_ack(struct tbj_a619_gmu_state *st,
     const struct tbj_a619_gmu_ops *ops, uint32_t expected_hdr,
     uint32_t timeout_us, uint32_t *error_out);
-
-/* Send HFI_H2F_MSG_INIT + poll ACK, then bring GX rail/SPTPRAC online. */
-int tbj_a619_gmu_gx_power_on(struct tbj_a619_gmu_state *st,
-    const struct tbj_a619_gmu_ops *ops, uint32_t gx_vote_idx, uint32_t mx_vote_idx);
 
 #ifdef __cplusplus
 }

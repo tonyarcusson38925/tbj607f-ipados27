@@ -62,14 +62,24 @@ int tbj_a619_zap_parse_mdt(const void *mdt, size_t mdt_len,
 /* Read-only TrustZone capability check (PAS_IS_SUPPORTED for GPU_PAS_ID=13). */
 bool tbj_a619_zap_pas_supported(const struct tbj_a619_zap_ops *ops);
 
+struct tbj_a619_zap_result {
+	int step;            /* 0=ok, 1=args, 2=mdt, 3=init, 4=mem_setup, 5=auth */
+	int smc_rc;          /* raw x0 from TZ SMC */
+	uint64_t tz_res0;    /* raw x1 from TZ SMC */
+	uint32_t loadable;
+	uint64_t span_bytes;
+};
+
 /*
  * Authenticate & reset zap shader using caller-supplied contiguous 4K-aligned
  * metadata buffer (meta_phys) and reserved pil_gpu_mem (0xf0d00000, 0x1000).
+ * Proceeds even if PAS_IS_SUPPORTED reports 0 (matching TZ quirks on SM7225/SM7325).
  * Never blocks boot: returns negative errno-style code on failure.
  */
 int tbj_a619_zap_load_and_auth(const struct tbj_a619_zap_ops *ops,
     uint64_t meta_phys, const void *mdt, size_t mdt_len,
-    const void *seg_b02, size_t seg_b02_len);
+    const void *seg_b02, size_t seg_b02_len,
+    struct tbj_a619_zap_result *diag);
 
 #ifdef __cplusplus
 }

@@ -140,8 +140,13 @@ tbj_a619_zap_pas_supported(const struct tbj_a619_zap_ops *ops)
 int
 tbj_a619_zap_load_and_auth(const struct tbj_a619_zap_ops *ops,
     uint64_t meta_phys, const void *mdt, size_t mdt_len,
-    const void *seg_b02, size_t seg_b02_len)
+    const void *seg_b02, size_t seg_b02_len,
+    struct tbj_a619_zap_result *diag)
 {
+	if (diag != NULL) {
+		memset(diag, 0, sizeof(*diag));
+		diag->step = 1;
+	}
 	if (ops == NULL || ops->smc == NULL || ops->copy_to_phys == NULL ||
 	    ops->zero_phys == NULL || mdt == NULL || seg_b02 == NULL) {
 		return -1;
@@ -153,30 +158,52 @@ tbj_a619_zap_load_and_auth(const struct tbj_a619_zap_ops *ops,
 	struct tbj_a619_mdt_info info;
 	int rc = tbj_a619_zap_parse_mdt(mdt, mdt_len, &info);
 	if (rc != 0) {
+		if (diag != NULL) {
+			diag->step = 2;
+		}
 		return -10 + rc;
 	}
+	if (diag != NULL) {
+		diag->loadable = info.loadable_count;
+		diag->span_bytes = info.span_bytes;
+	}
 	if (info.span_bytes > TBJ_PIL_GPU_MEM_SIZE || seg_b02_len > TBJ_PIL_GPU_MEM_SIZE) {
+		if (diag != NULL) {
+			diag->step = 2;
+		}
 		return -20;
 	}
 
-	if (!tbj_a619_zap_pas_supported(ops)) {
-		return -21;
+	/* 1. PAS_INIT_IMAGE with 4K-aligned non-cacheable metadata copy.
+	 *    Proceed directly even if PAS_IS_SUPPORTED reports 0 (TZ quirk). */
+	if (diag != NULL) {
+		diag->step = 3;
 	}
-
-	/* 1. PAS_INIT_IMAGE with 4K-aligned non-cacheable metadata copy. */
 	ops->copy_to_phys(ops->ctx, meta_phys, mdt, mdt_len);
 	uint64_t res0 = 0;
 	rc = ops->smc(ops->ctx,
 	    TBJ_SCM_SIP_FNID64(TBJ_SCM_SVC_PIL, TBJ_SCM_PIL_PAS_INIT_IMAGE),
 	    SCM_ARGS_2_VAL_RW, TBJ_A619_GPU_PAS_ID, meta_phys, 0u, &res0);
+	if (diag != NULL) {
+		diag->smc_rc = rc;
+		diag->tz_res0 = res0;
+	}
 	if (rc != 0 || res0 != 0u) {
 		return -30;
 	}
 
 	/* 2. PAS_MEM_SETUP for pil_gpu_mem@0xf0d00000 (0x1000 bytes). */
+	if (diag != NULL) {
+		diag->step = 4;
+	}
+	res0 = 0;
 	rc = ops->smc(ops->ctx,
 	    TBJ_SCM_SIP_FNID64(TBJ_SCM_SVC_PIL, TBJ_SCM_PIL_PAS_MEM_SETUP),
 	    SCM_ARGS_3, TBJ_A619_GPU_PAS_ID, TBJ_PIL_GPU_MEM_BASE, TBJ_PIL_GPU_MEM_SIZE, &res0);
+	if (diag != NULL) {
+		diag->smc_rc = rc;
+		diag->tz_res0 = res0;
+	}
 	if (rc != 0 || res0 != 0u) {
 		return -31;
 	}
@@ -186,11 +213,22 @@ tbj_a619_zap_load_and_auth(const struct tbj_a619_zap_ops *ops,
 	ops->copy_to_phys(ops->ctx, TBJ_PIL_GPU_MEM_BASE, seg_b02, seg_b02_len);
 
 	/* 4. PAS_AUTH_AND_RESET. */
+	if (diag != NULL) {
+		diag->step = 5;
+	}
+	res0 = 0;
 	rc = ops->smc(ops->ctx,
 	    TBJ_SCM_SIP_FNID64(TBJ_SCM_SVC_PIL, TBJ_SCM_PIL_PAS_AUTH_AND_RESET),
 	    SCM_ARGS_1, TBJ_A619_GPU_PAS_ID, 0u, 0u, &res0);
+	if (diag != NULL) {
+		diag->smc_rc = rc;
+		diag->tz_res0 = res0;
+	}
 	if (rc != 0 || res0 != 0u) {
 		return -32;
+	}
+	if (diag != NULL) {
+		diag->step = 0;
 	}
 	return 0;
 }

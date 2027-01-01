@@ -43,6 +43,7 @@ extern "C" {
 #define TBJ_PM4_CP_MEM_WRITE            0x3du
 #define TBJ_PM4_CP_EVENT_WRITE          0x46u
 #define TBJ_PM4_CP_ME_INIT              0x48u
+#define TBJ_PM4_CP_SET_SECURE_MODE      0x66u
 #define TBJ_PM4_EVENT_CACHE_FLUSH_TS    0x04u
 
 /* Ringbuffer defaults (32 KiB ring = 8192 dwords, blksize = 32 bytes) */
@@ -77,12 +78,19 @@ uint32_t tbj_a619_pm4_pkt7(uint8_t opcode, uint16_t count);
 /* Read CP_ALWAYS_ON_COUNTER (19.2 MHz ticks) safely with hi/lo rollover retry. */
 uint64_t tbj_a619_cp_read_ao_counter(const struct tbj_a619_cp_ops *ops);
 
+/* Minimal A619 RBBM/UCHE/CP/ADDR_MODE setup before enabling SQE. */
+void tbj_a619_cp_hw_init_a619(const struct tbj_a619_cp_ops *ops);
+
 /* Initialize SQE instruction base, RB0 base/cntl/rptr shadow, and clear RBBM IRQ. */
 int tbj_a619_cp_init(struct tbj_a619_cp_state *st,
     const struct tbj_a619_cp_ops *ops,
     uint32_t *rb_virt, uint64_t rb_iova,
     uint32_t *rptr_virt, uint64_t rptr_iova,
     uint64_t sqe_iova);
+
+/* Switch out of secure mode via CP_SET_SECURE_MODE(0) after ZAP auth succeeds. */
+int tbj_a619_cp_set_secure_mode(struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t mode, uint32_t timeout_us);
 
 /*
  * Emit A6xx CP_ME_INIT (a6xx_gpu.c:911-931) and kick WPTR.

@@ -76,6 +76,50 @@ rb_emit(struct tbj_a619_cp_state *st, uint32_t word)
 	st->wptr = (st->wptr + 1u) & (TBJ_A619_RB_DWORDS - 1u);
 }
 
+void
+tbj_a619_cp_hw_init_a619(const struct tbj_a619_cp_ops *ops)
+{
+	if (ops == NULL || ops->wr32 == NULL) {
+		return;
+	}
+	/* Linux a6xx_gpu.c:1210-1420 (A619 = ADRENO_6XX_GEN1, non-A610 family). */
+	cp_wr(ops, 0xf803u, 0u);          /* RBBM_SECVID_TSB_CNTL */
+	cp_wr(ops, 0xf800u, 0u);          /* RBBM_SECVID_TSB_TRUSTED_BASE_LO */
+	cp_wr(ops, 0xf801u, 0u);          /* RBBM_SECVID_TSB_TRUSTED_BASE_HI */
+	cp_wr(ops, 0xf802u, 0u);          /* RBBM_SECVID_TSB_TRUSTED_SIZE */
+
+	/* 64-bit addressing mode across all blocks. */
+	static const uint32_t addr_mode_regs[] = {
+		0x0842u, 0x0c01u, 0x8601u, 0x8e05u, 0x9e01u, 0xbe05u,
+		0xa601u, 0x9601u, 0x0e00u, 0xae01u, 0xb601u, 0xf810u,
+	};
+	for (size_t i = 0; i < sizeof(addr_mode_regs) / sizeof(addr_mode_regs[0]); i++) {
+		cp_wr(ops, addr_mode_regs[i], 1u);
+	}
+
+	cp_wr(ops, 0x0010u, 0x3u);        /* RBBM_VBIF_CLIENT_QOS_CNTL */
+	cp_wr(ops, 0x050bu, 0xffffffffu); /* RBBM_PERFCTR_GPU_BUSY_MASKED */
+
+	/* GMEM 512 KiB @ [0x100000, 0x17ffff]. */
+	cp_wr(ops, 0x0e0bu, 0x00100000u); /* UCHE_GMEM_RANGE_MIN_LO */
+	cp_wr(ops, 0x0e0cu, 0x0u);
+	cp_wr(ops, 0x0e0du, 0x0017ffffu); /* UCHE_GMEM_RANGE_MAX_LO */
+	cp_wr(ops, 0x0e0eu, 0x0u);
+	cp_wr(ops, 0x0e18u, 0x804u);      /* UCHE_FILTER_CNTL */
+	cp_wr(ops, 0x0e17u, 0x4u);        /* UCHE_CACHE_WAYS */
+
+	/* A619 ROQ & mem pool (else branch in a6xx_gpu.c:1305-1325). */
+	cp_wr(ops, 0x08c2u, 0x010000c0u); /* CP_ROQ_THRESHOLDS_2 */
+	cp_wr(ops, 0x08c1u, 0x8040362cu); /* CP_ROQ_THRESHOLDS_1 */
+	cp_wr(ops, 0x08c3u, 128u);        /* CP_MEM_POOL_SIZE */
+
+	cp_wr(ops, 0x9e00u, TBJ_A619_PRIM_FIFO_THRESHOLD); /* PC_DBG_ECO_CNTL */
+	cp_wr(ops, 0x098du, 0x1u);        /* CP_AHB_CNTL */
+	cp_wr(ops, 0x001fu, (1u << 30) | 0x3fffffu); /* RBBM_INTERFACE_HANG_INT_CNTL */
+	cp_wr(ops, 0x0e19u, (1u << 7) | 0x1u);       /* UCHE_CLIENT_PF */
+	cp_mb();
+}
+
 int
 tbj_a619_cp_init(struct tbj_a619_cp_state *st,
     const struct tbj_a619_cp_ops *ops,
@@ -120,7 +164,8 @@ tbj_a619_cp_init(struct tbj_a619_cp_state *st,
 	cp_wr(ops, TBJ_CP_RB_BASE_HI, (uint32_t)(rb_iova >> 32));
 	cp_wr(ops, TBJ_CP_RB_RPTR_ADDR_LO, (uint32_t)(rptr_iova & 0xffffffffu));
 	cp_wr(ops, TBJ_CP_RB_RPTR_ADDR_HI, (uint32_t)(rptr_iova >> 32));
-	cp_wr(ops, TBJ_CP_RB_CNTL, A6XX_RB_CNTL_DEFAULT);
+	/* A619 (ADRENO_6XX_GEN1) has hw_apriv = false -> set NO_UPDATE bit. */
+	cp_wr(ops, TBJ_CP_RB_CNTL, A6XX_RB_CNTL_DEFAULT | TBJ_A619_RB_CNTL_NO_UPDATE);
 	cp_wr(ops, TBJ_CP_RB_WPTR, 0u);
 	cp_mb();
 
@@ -150,6 +195,33 @@ tbj_a619_cp_me_init(struct tbj_a619_cp_state *st,
 	rb_emit(st, 0x00000000u);
 	rb_emit(st, 0x00000000u);
 
+	if (ops->dcache_clean != NULL) {
+		ops->dcache_clean(ops->ctx, st->rb_virt, TBJ_A619_RB_BYTES);
+	}
+	cp_mb();
+	cp_wr(ops, TBJ_CP_RB_WPTR, st->wptr);
+
+	uint32_t waited = 0u;
+	while (waited <= timeout_us) {
+		if (cp_rd(ops, TBJ_CP_RB_RPTR) == st->wptr) {
+			return 0;
+		}
+		ops->delay_us(ops->ctx, 50u);
+		waited += 50u;
+	}
+	return -10;
+}
+
+int
+tbj_a619_cp_set_secure_mode(struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t mode, uint32_t timeout_us)
+{
+	if (st == NULL || ops == NULL || ops->rd32 == NULL ||
+	    ops->wr32 == NULL || ops->delay_us == NULL || st->rb_virt == NULL) {
+		return -1;
+	}
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_SET_SECURE_MODE, 1u));
+	rb_emit(st, mode);
 	if (ops->dcache_clean != NULL) {
 		ops->dcache_clean(ops->ctx, st->rb_virt, TBJ_A619_RB_BYTES);
 	}
