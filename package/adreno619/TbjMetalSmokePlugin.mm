@@ -198,7 +198,15 @@ static void *smokeThread(void *arg) {
 }
 
 - (id)initWithAcceleratorPort:(unsigned)port {
-    if (__sync_bool_compare_and_swap(&gRan, 0, 1)) {
+    // Never let ARC send -dealloc to an uninitialized _MTLDevice (dereferences NULL).
+    static NSMutableArray *gKept = nil;
+    @synchronized([NativeAdrenoMetalPlugin class]) {
+        if (!gKept) gKept = [[NSMutableArray alloc] init];
+        [gKept addObject:self];
+    }
+    const char *prog = getprogname();
+    bool isBackboard = (prog && strcmp(prog, "backboardd") == 0);
+    if (isBackboard && port && __sync_bool_compare_and_swap(&gRan, 0, 1)) {
         if (void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL)) {
             if (auto retain = (int (*)(unsigned))dlsym(iokit, "IOObjectRetain")) retain(port);
         }
