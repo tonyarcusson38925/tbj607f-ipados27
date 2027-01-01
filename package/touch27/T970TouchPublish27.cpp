@@ -23,7 +23,10 @@ extern "C" IOService *apolloTouchHidAllocate(void);
 extern "C" IOReturn apolloTouchHidSubmit(IOService *service, const ApolloTouchFrame *frame);
 extern "C" IOService *t970ButtonsHidAllocate(void);
 extern "C" IOReturn t970ButtonsHidSubmit(IOService *service, uint32_t mask);
-extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) __attribute__((weak));
+extern "C" __attribute__((weak)) void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    (void)sink;
+    (void)context;
+}
 extern "C" void apollo_touch_hid_static_init(void) asm("__GLOBAL__sub_I_ApolloTouchHid.cpp");
 extern "C" void native_touch_probe(void);
 extern "C" volatile unsigned native_touch_stage_req;
