@@ -13,6 +13,8 @@ extern "C" {
 
 /* True once Stage 3 SELFTEST passed and the CP is live for client submissions. */
 bool tbj_gpu_core_ready(void);
+/* True if bidirectional hardware IO-coherence (WB-IS SMMU PTEs) passed probe. */
+bool tbj_gpu_core_is_coherent(void);
 
 /* NativeAdrenoAbiParams / NativeAdrenoAbiDeviceInfo for the A619 (see TbjNativeAdrenoABI.h). */
 void tbj_gpu_core_get_params(void *out);            /* NativeAdrenoAbiParams * */

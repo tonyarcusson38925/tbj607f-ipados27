@@ -101,6 +101,7 @@ volatile uint32_t gZapFnidBase = 0x42000000u;
 static ProbeState *gCoreState = nullptr;
 static IOLock *gCoreLock = nullptr;
 static bool gCoreReady = false;
+static bool gCoreCoherent = false;
 static uint64_t gCoreFaults = 0, gCoreSuspends = 0;
 
 void gpuLog(const char *msg) {
@@ -869,6 +870,39 @@ void gpuProbeThread(void *, wait_result_t) {
     gpuLog(line);
     logSmmuFaults(&smmuOps, &s->smmuInfo, "s4a_ib1");
 
+    // Bidirectional hardware IO-coherence probe (WB-IS SMMU PTEs without CPU cache flushes).
+    DmaBuf cohBuf = {};
+    uint32_t cohVal = 0u;
+    bool cohOk = false;
+    if (allocDma(4096u, cohBuf)) {
+        if (tbj_gpu_core_map_pages(kIovaUserVaStart, cohBuf.desc, 4096u, false, true, 3u) == 0) {
+            volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(cohBuf.va);
+            // Pre-warm CPU cache line at +0x100 with stale sentinel (no cleanToPoc!).
+            p[64] = 0xdeadbeefu;
+            uint64_t dstIova = kIovaUserVaStart + 0x100u;
+            // Write IB into CPU cache WITHOUT cleanToPoc so GPU must snoop CPU cache.
+            p[0] = tbj_a619_pm4_pkt7(TBJ_PM4_CP_MEM_WRITE, 3u);
+            p[1] = static_cast<uint32_t>(dstIova & 0xffffffffu);
+            p[2] = static_cast<uint32_t>(dstIova >> 32);
+            p[3] = 0x6190c04eu;
+            __asm__ volatile("dsb ish" ::: "memory");
+            uint64_t cIova = kIovaUserVaStart;
+            uint32_t cDwords = 4u;
+            uint32_t cFence = tbj_gpu_core_submit(&cIova, &cDwords, 1u);
+            if (cFence != 0u && tbj_gpu_core_wait_fence(cFence, 200000000ull)) {
+                __asm__ volatile("dsb ish" ::: "memory");
+                // Read back WITHOUT invalidating CPU cache so GPU write must snoop CPU cache.
+                cohVal = p[64];
+                cohOk = (cohVal == 0x6190c04eu);
+            }
+            tbj_gpu_core_unmap_pages(kIovaUserVaStart, 4096u);
+        }
+        freeDma(cohBuf);
+    }
+    __atomic_store_n(&gCoreCoherent, cohOk, __ATOMIC_RELEASE);
+    snprintf(line, sizeof(line), "tbj-gpu: s4a coh val=%#x coherent=%d", cohVal, cohOk ? 1 : 0);
+    gpuLog(line);
+
     tbj_adreno619_publish_services();
 }
 
@@ -876,6 +910,10 @@ void gpuProbeThread(void *, wait_result_t) {
 
 extern "C" bool tbj_gpu_core_ready(void) {
     return __atomic_load_n(&gCoreReady, __ATOMIC_ACQUIRE) && gCoreState != nullptr && gCoreLock != nullptr;
+}
+
+extern "C" bool tbj_gpu_core_is_coherent(void) {
+    return __atomic_load_n(&gCoreCoherent, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void tbj_gpu_core_get_params(void *out) {

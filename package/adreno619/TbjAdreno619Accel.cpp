@@ -82,6 +82,9 @@ static uint64_t gWiredBytes = 0;
 static IOLock *gWiredLock = nullptr;
 static volatile uint32_t gOpenCount = 0;
 static volatile uint32_t gMarkCount = 0;
+static volatile uint32_t gSubmitCount = 0;
+static volatile uint32_t gWaitCount = 0;
+static volatile uint32_t gImportCount = 0;
 static char gStreamBuf[68];
 static uint32_t gStreamLen = 0;
 static uint32_t gStreamLogged = 0;
@@ -499,6 +502,15 @@ IOReturn AGXDeviceUserClient::doBoImport(const void *in, uint32_t inSize,
     bo.imported = true;
     IOLockUnlock(fLock);
 
+    uint32_t impN = __atomic_add_fetch(&gImportCount, 1u, __ATOMIC_RELAXED);
+    if (impN <= 4u || impN == 10u || impN == 25u) {
+        char iline[96];
+        snprintf(iline, sizeof(iline), "tbj-gpu: s4c import #%u h=%llu bytes=%llu",
+            impN, static_cast<unsigned long long>(handle),
+            static_cast<unsigned long long>(req.bytes));
+        accelLog(iline);
+    }
+
     NativeAdrenoAbiBoAllocReply reply = { handle };
     __builtin_memcpy(out, &reply, sizeof(reply));
     return kIOReturnSuccess;
@@ -527,8 +539,9 @@ IOReturn AGXDeviceUserClient::doBoMap(const void *in, uint32_t inSize,
         IOLockUnlock(fLock);
         return kIOReturnBadArgument;
     }
-    bool wb = (!bo->imported) ? true : (req.writeback != 0);
-    uint32_t sh = (!bo->imported) ? 3u : req.shareability;
+    bool hwCoh = tbj_gpu_core_is_coherent();
+    bool wb = hwCoh ? true : false;
+    uint32_t sh = hwCoh ? 3u : 2u;
     int rc = tbj_gpu_core_map_pages(req.iova, bo->desc, bo->bytes,
         (req.permissions & 2u) == 0, wb, sh);
     if (rc != 0) {
@@ -629,6 +642,16 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
         }
     }
 
+    // If hardware IO-coherence is absent, clean+invalidate all mapped BOs before submission
+    // so GPU never reads stale DRAM for cached CPU-written buffers or imported IOSurfaces.
+    if (!tbj_gpu_core_is_coherent()) {
+        for (uint32_t i = 1u; i <= kMaxBos; i++) {
+            if (fBos[i].desc && fBos[i].mapped) {
+                tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
+            }
+        }
+    }
+
     uint32_t fence = tbj_gpu_core_submit(ibIovas, ibDwords, bufferCount);
     if (fence == 0) {
         IOLockUnlock(fLock);
@@ -642,6 +665,14 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
     }
     IOLockUnlock(fLock);
 
+    uint32_t subN = __atomic_add_fetch(&gSubmitCount, 1u, __ATOMIC_RELAXED);
+    if (subN <= 5u || subN == 10u || subN == 25u || subN == 50u || subN == 100u || subN == 200u) {
+        char sline[96];
+        snprintf(sline, sizeof(sline), "tbj-gpu: s4c sub #%u fence=%u ibs=%u imp=%u",
+            subN, fence, bufferCount, importCount);
+        accelLog(sline);
+    }
+
     NativeAdrenoAbiSubmitReply reply = { fence };
     __builtin_memcpy(out, &reply, sizeof(reply));
     return kIOReturnSuccess;
@@ -653,6 +684,22 @@ IOReturn AGXDeviceUserClient::doWaitFence(const void *in, uint32_t inSize) {
     __builtin_memcpy(&req, in, sizeof(req));
     if (req.fence == 0) return kIOReturnSuccess;
     bool done = tbj_gpu_core_wait_fence(static_cast<uint32_t>(req.fence), req.timeout_ns);
+    if (done && !tbj_gpu_core_is_coherent() && fLock && fBos) {
+        IOLockLock(fLock);
+        for (uint32_t i = 1u; i <= kMaxBos; i++) {
+            if (fBos[i].desc && fBos[i].mapped) {
+                tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
+            }
+        }
+        IOLockUnlock(fLock);
+    }
+    uint32_t waitN = __atomic_add_fetch(&gWaitCount, 1u, __ATOMIC_RELAXED);
+    if (waitN <= 3u || waitN == 10u || waitN == 50u) {
+        char wline[80];
+        snprintf(wline, sizeof(wline), "tbj-gpu: s4c wait #%u fence=%u done=%d",
+            waitN, static_cast<uint32_t>(req.fence), done ? 1 : 0);
+        accelLog(wline);
+    }
     return done ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
