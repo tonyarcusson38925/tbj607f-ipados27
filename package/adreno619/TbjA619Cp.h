@@ -54,6 +54,7 @@ extern "C" {
 #define TBJ_PM4_EVENT_CACHE_FLUSH_TS    0x04u
 #define TBJ_PM4_EVENT_CCU_INVALIDATE_DEPTH  24u
 #define TBJ_PM4_EVENT_CCU_INVALIDATE_COLOR  25u
+#define TBJ_PM4_EVENT_CACHE_INVALIDATE  0x31u
 
 /* Ringbuffer defaults (32 KiB ring = 8192 dwords, blksize = 32 bytes) */
 #define TBJ_A619_RB_BYTES               (32u * 1024u)
@@ -132,6 +133,10 @@ uint32_t tbj_a619_cp_retired_fence(const struct tbj_a619_cp_state *st,
 /* True when the requested fence has retired (wrap-safe compare). */
 bool tbj_a619_cp_fence_done(const struct tbj_a619_cp_state *st,
     const struct tbj_a619_cp_ops *ops, uint32_t fence);
+
+/* Wait until CP_RB_RPTR == wptr and all submitted fences have retired. */
+bool tbj_a619_cp_wait_idle(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t timeout_us);
 
 #ifdef __cplusplus
 }

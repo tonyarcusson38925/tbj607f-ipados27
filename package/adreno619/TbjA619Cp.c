@@ -243,7 +243,7 @@ tbj_a619_cp_submit_ibs(struct tbj_a619_cp_state *st,
 		return 0u;
 	}
 
-	uint32_t wanted = 16u + 4u * count;
+	uint32_t wanted = 24u + 4u * count;
 	uint32_t waited = 0u;
 	for (;;) {
 		uint32_t rptr = cp_rd(ops, TBJ_CP_RB_RPTR);
@@ -258,11 +258,17 @@ tbj_a619_cp_submit_ibs(struct tbj_a619_cp_state *st,
 	/* Skip 0 so the first live fence is 1. */
 	if (++st->fence == 0u) st->fence = 1u;
 
+	/* Prologue: invalidate CCU + UCHE and wait for idle before user IBs. */
 	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 1u));
 	rb_emit(st, TBJ_PM4_EVENT_CCU_INVALIDATE_DEPTH);
 
 	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 1u));
 	rb_emit(st, TBJ_PM4_EVENT_CCU_INVALIDATE_COLOR);
+
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 1u));
+	rb_emit(st, TBJ_PM4_EVENT_CACHE_INVALIDATE);
+
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_WAIT_FOR_IDLE, 0u));
 
 	for (uint32_t i = 0; i < count; i++) {
 		uint64_t ib = ib_iovas[i];
@@ -271,6 +277,9 @@ tbj_a619_cp_submit_ibs(struct tbj_a619_cp_state *st,
 		rb_emit(st, (uint32_t)(ib >> 32));
 		rb_emit(st, ib_dwords[i]);
 	}
+
+	/* Epilogue: drain all IB memory writes before retiring fence timestamp. */
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_WAIT_FOR_IDLE, 0u));
 
 	uint64_t ts_iova = st->rptr_iova + 8u;
 	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 4u));
@@ -310,6 +319,28 @@ tbj_a619_cp_fence_done(const struct tbj_a619_cp_state *st,
 	if (fence == 0u) return true;
 	int32_t diff = (int32_t)(tbj_a619_cp_retired_fence(st, ops) - fence);
 	return diff >= 0;
+}
+
+bool
+tbj_a619_cp_wait_idle(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t timeout_us)
+{
+	if (st == NULL || ops == NULL || ops->rd32 == NULL || ops->delay_us == NULL) {
+		return false;
+	}
+	uint32_t waited = 0u;
+	for (;;) {
+		bool rptr_ok = (cp_rd(ops, TBJ_CP_RB_RPTR) == st->wptr);
+		bool fence_ok = (st->fence == 0u) || tbj_a619_cp_fence_done(st, ops, st->fence);
+		if (rptr_ok && fence_ok) {
+			return true;
+		}
+		if (waited >= timeout_us) {
+			return false;
+		}
+		ops->delay_us(ops->ctx, 20u);
+		waited += 20u;
+	}
 }
 
 int

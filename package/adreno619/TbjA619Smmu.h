@@ -40,6 +40,7 @@ struct tbj_a619_smmu_domain {
 	uint32_t cb_index;
 	uint32_t smr_index;
 	uint32_t stream_id;
+	uint16_t asid;           /* 16-bit ASID programmed in TTBR0[63:48] */
 	void *l1_virt;           /* 4 KiB L1 table (covers 4 GiB via 4 entries x 1 GiB) */
 	uint64_t l1_phys;
 };
@@ -79,7 +80,16 @@ int tbj_a619_smmu_attach(const struct tbj_a619_smmu_ops *ops,
     const struct tbj_a619_smmu_info *info,
     const struct tbj_a619_smmu_domain *dom);
 
-/* Issue CB TLB invalidate + sync and poll TLBSTATUS. */
+/* Switch CB TTBR0 to `dom` (caller must guarantee GPU is idle) and invalidate its ASID. */
+int tbj_a619_smmu_switch_ttbr0(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info,
+    const struct tbj_a619_smmu_domain *dom);
+
+/* Issue CB TLB invalidate for a specific ASID + sync and poll TLBSTATUS. */
+int tbj_a619_smmu_tlb_sync_asid(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info, uint32_t cb_index, uint16_t asid);
+
+/* Issue CB TLB invalidate (ASID 0) + sync and poll TLBSTATUS. */
 int tbj_a619_smmu_tlb_sync(const struct tbj_a619_smmu_ops *ops,
     const struct tbj_a619_smmu_info *info, uint32_t cb_index);
 

@@ -55,6 +55,10 @@ static constexpr uint64_t kIovaGpuRptr = 0x01030000ull; // CB0 (GPU SID 0), 4 Ki
 static constexpr uint64_t kPaMask36Bit = 0x0000000ffffff000ull; // < 64 GiB (TCR2 PASIZE=36)
 static constexpr uint32_t kPtChunkBytes = 64u * 4096u;          // 256 KiB = 64 PT pages
 static constexpr uint32_t kPtChunkMax = 16u;
+static constexpr uint32_t kVmPtChunkBytes = 16u * 4096u;        // 64 KiB = 16 PT pages per client chunk
+static constexpr uint32_t kVmPtChunkMax = 128u;                 // up to 2048 PT pages (4 GiB VA) per client
+static constexpr uint32_t kAsidBase = 16u;
+static constexpr uint32_t kAsidCount = 256u;
 static constexpr uint32_t kGmuLogPages = 4u;
 static constexpr uint32_t kGmuDbgBytes = 16384u;
 static constexpr uint32_t kSelftestSentinel = 0x6190c0deu;
@@ -98,11 +102,21 @@ volatile uint32_t gGpuFlagsReq = 0;
 volatile uint32_t gZapFnidBase = 0x42000000u;
 
 // Core backend state (guarded by gCoreLock once live).
+struct TbjGpuVm {
+    struct tbj_a619_smmu_domain dom;
+    struct tbj_a619_smmu_ops ops;
+    DmaBuf ptChunks[kVmPtChunkMax];
+    uint32_t ptChunkCount;
+    uint32_t ptChunkUsed;
+};
+
 static ProbeState *gCoreState = nullptr;
 static IOLock *gCoreLock = nullptr;
 static bool gCoreReady = false;
 static bool gCoreCoherent = false;
 static uint64_t gCoreFaults = 0, gCoreSuspends = 0;
+static TbjGpuVm *gActiveVm = nullptr;
+static uint64_t gAsidBitmap[(kAsidCount + 63u) / 64u] = {};
 
 void gpuLog(const char *msg) {
     IOLog("%s\n", msg);
@@ -274,6 +288,52 @@ void *ptPhysToVirt(void *ctx, uint64_t phys) {
         }
     }
     return nullptr;
+}
+
+void *vmAllocPtPage(void *ctx, uint64_t *physOut) {
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(ctx);
+    if (!vm) return nullptr;
+    if (vm->ptChunkCount == 0u || vm->ptChunkUsed >= kVmPtChunkBytes) {
+        if (vm->ptChunkCount >= kVmPtChunkMax) return nullptr;
+        DmaBuf &chunk = vm->ptChunks[vm->ptChunkCount];
+        if (!allocDma(kVmPtChunkBytes, chunk)) return nullptr;
+        vm->ptChunkCount++;
+        vm->ptChunkUsed = 0u;
+    }
+    DmaBuf &chunk = vm->ptChunks[vm->ptChunkCount - 1u];
+    uint32_t off = vm->ptChunkUsed;
+    vm->ptChunkUsed += 4096u;
+    if (physOut) *physOut = chunk.phys + off;
+    return chunk.va + off;
+}
+
+void *vmPtPhysToVirt(void *ctx, uint64_t phys) {
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(ctx);
+    if (!vm) return nullptr;
+    for (uint32_t i = 0; i < vm->ptChunkCount; i++) {
+        const DmaBuf &chunk = vm->ptChunks[i];
+        if (chunk.va && phys >= chunk.phys && phys - chunk.phys < chunk.size) {
+            return chunk.va + (phys - chunk.phys);
+        }
+    }
+    return nullptr;
+}
+
+uint16_t allocAsidLocked() {
+    for (uint32_t i = 0; i < kAsidCount; i++) {
+        uint64_t mask = 1ull << (i & 63u);
+        if ((gAsidBitmap[i >> 6] & mask) == 0u) {
+            gAsidBitmap[i >> 6] |= mask;
+            return static_cast<uint16_t>(kAsidBase + i);
+        }
+    }
+    return 0u;
+}
+
+void freeAsidLocked(uint16_t asid) {
+    if (asid < kAsidBase || asid >= kAsidBase + kAsidCount) return;
+    uint32_t idx = asid - kAsidBase;
+    gAsidBitmap[idx >> 6] &= ~(1ull << (idx & 63u));
 }
 
 bool readChosenBlob(IORegistryEntry *chosen, const char *name,
@@ -945,13 +1005,76 @@ extern "C" void tbj_gpu_core_get_device_info(void *out) {
     __builtin_memcpy(out, &info, sizeof(info));
 }
 
-extern "C" int tbj_gpu_core_map_pages(uint64_t iova, IOMemoryDescriptor *mem,
+extern "C" void *tbj_gpu_core_vm_create(void) {
+    if (!tbj_gpu_core_ready()) return nullptr;
+    IOLockLock(gCoreLock);
+    uint16_t asid = allocAsidLocked();
+    ProbeState *s = gCoreState;
+    IOLockUnlock(gCoreLock);
+    if (asid == 0u) return nullptr;
+
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(IOMallocZero(sizeof(TbjGpuVm)));
+    if (!vm) {
+        IOLockLock(gCoreLock);
+        freeAsidLocked(asid);
+        IOLockUnlock(gCoreLock);
+        return nullptr;
+    }
+    vm->ops = {
+        nullptr, nullptr, nullptr, mmioDelayUs, vmAllocPtPage, vmPtPhysToVirt, dcacheCleanCb, vm
+    };
+    int rc = tbj_a619_smmu_domain_init(&vm->ops, &vm->dom, 0u, 0u, TBJ_ADRENO_SMMU_SID_GPU);
+    if (rc == 0) {
+        vm->dom.asid = asid;
+        // Map fixed kernel GPU buffers (< 0x10000000) into every client table so SQE/RB/RPTR
+        // remain accessible while CB0 TTBR0 points to this client's page table.
+        rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
+        if (rc == 0)
+            rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuRb, s->rbBuf.phys, TBJ_A619_RB_BYTES, false);
+        if (rc == 0)
+            rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuRptr, s->rptrBuf.phys, 4096u, false);
+    }
+    if (rc != 0) {
+        for (uint32_t i = 0; i < vm->ptChunkCount; i++) freeDma(vm->ptChunks[i]);
+        IOFree(vm, sizeof(TbjGpuVm));
+        IOLockLock(gCoreLock);
+        freeAsidLocked(asid);
+        IOLockUnlock(gCoreLock);
+        return nullptr;
+    }
+    return vm;
+}
+
+extern "C" void tbj_gpu_core_vm_destroy(void *vmPtr) {
+    if (!vmPtr || !tbj_gpu_core_ready()) return;
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(vmPtr);
+    IOLockLock(gCoreLock);
+    ProbeState *s = gCoreState;
+    if (gActiveVm == vm) {
+        (void)tbj_a619_cp_wait_idle(&s->cpSt, &s->cpOps, 1000000u);
+        (void)tbj_a619_smmu_switch_ttbr0(&s->smmuOps, &s->smmuInfo, &s->domGpu);
+        gActiveVm = nullptr;
+    } else {
+        (void)tbj_a619_smmu_tlb_sync_asid(&s->smmuOps, &s->smmuInfo, 0u, vm->dom.asid);
+    }
+    freeAsidLocked(vm->dom.asid);
+    IOLockUnlock(gCoreLock);
+    for (uint32_t i = 0; i < vm->ptChunkCount; i++) freeDma(vm->ptChunks[i]);
+    IOFree(vm, sizeof(TbjGpuVm));
+}
+
+extern "C" int tbj_gpu_core_vm_map_pages(void *vmPtr, uint64_t iova, IOMemoryDescriptor *mem,
     uint64_t size, bool ro, bool wb, uint32_t sh) {
     if (!tbj_gpu_core_ready() || !mem || size == 0 || ((iova | size) & 0xfffull) != 0) {
         return -1;
     }
-    IOLockLock(gCoreLock);
     ProbeState *s = gCoreState;
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(vmPtr);
+    if (!vm) IOLockLock(gCoreLock);
+    const struct tbj_a619_smmu_ops *ptOps = vm ? &vm->ops : &s->smmuOps;
+    struct tbj_a619_smmu_domain *dom = vm ? &vm->dom : &s->domGpu;
+    uint16_t asid = dom->asid;
+
     uint64_t mapped = 0;
     int rc = 0;
     while (mapped < size) {
@@ -970,7 +1093,7 @@ extern "C" int tbj_gpu_core_map_pages(uint64_t iova, IOMemoryDescriptor *mem,
             break;
         }
         for (uint64_t p = 0; p < chunk; p += 4096ull) {
-            rc = tbj_a619_smmu_map_4k_attr(&s->smmuOps, &s->domGpu,
+            rc = tbj_a619_smmu_map_4k_attr(ptOps, dom,
                 iova + mapped + p, static_cast<uint64_t>(seg) + p, ro, wb, sh);
             if (rc != 0) break;
         }
@@ -979,35 +1102,70 @@ extern "C" int tbj_gpu_core_map_pages(uint64_t iova, IOMemoryDescriptor *mem,
     }
     if (rc != 0 && mapped > 0) {
         for (uint64_t p = 0; p < mapped; p += 4096ull) {
-            (void)tbj_a619_smmu_unmap_4k(&s->smmuOps, &s->domGpu, iova + p);
+            (void)tbj_a619_smmu_unmap_4k(ptOps, dom, iova + p);
         }
     }
-    (void)tbj_a619_smmu_tlb_sync(&s->smmuOps, &s->smmuInfo, 0u);
+    if (vm) IOLockLock(gCoreLock);
+    (void)tbj_a619_smmu_tlb_sync_asid(&s->smmuOps, &s->smmuInfo, 0u, asid);
     IOLockUnlock(gCoreLock);
     return rc;
 }
 
-extern "C" void tbj_gpu_core_unmap_pages(uint64_t iova, uint64_t size) {
+extern "C" void tbj_gpu_core_vm_unmap_pages(void *vmPtr, uint64_t iova, uint64_t size) {
     if (!tbj_gpu_core_ready() || size == 0 || ((iova | size) & 0xfffull) != 0) {
         return;
     }
+    ProbeState *s = gCoreState;
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(vmPtr);
+    if (!vm) IOLockLock(gCoreLock);
+    const struct tbj_a619_smmu_ops *ptOps = vm ? &vm->ops : &s->smmuOps;
+    struct tbj_a619_smmu_domain *dom = vm ? &vm->dom : &s->domGpu;
+    uint16_t asid = dom->asid;
+
+    for (uint64_t off = 0; off < size; off += 4096ull) {
+        (void)tbj_a619_smmu_unmap_4k(ptOps, dom, iova + off);
+    }
+    if (vm) IOLockLock(gCoreLock);
+    (void)tbj_a619_smmu_tlb_sync_asid(&s->smmuOps, &s->smmuInfo, 0u, asid);
+    IOLockUnlock(gCoreLock);
+}
+
+extern "C" uint32_t tbj_gpu_core_vm_submit(void *vmPtr, const uint64_t *ib_iovas,
+    const uint32_t *ib_dwords, uint32_t count) {
+    if (!tbj_gpu_core_ready()) return 0u;
+    TbjGpuVm *vm = static_cast<TbjGpuVm *>(vmPtr);
     IOLockLock(gCoreLock);
     ProbeState *s = gCoreState;
-    for (uint64_t off = 0; off < size; off += 4096ull) {
-        (void)tbj_a619_smmu_unmap_4k(&s->smmuOps, &s->domGpu, iova + off);
+    if (vm != gActiveVm) {
+        // Drain in-flight work before switching CB0 TTBR0 (mode 1 CPU table switch).
+        if (!tbj_a619_cp_wait_idle(&s->cpSt, &s->cpOps, 1000000u)) {
+            IOLockUnlock(gCoreLock);
+            return 0u;
+        }
+        const struct tbj_a619_smmu_domain *target = vm ? &vm->dom : &s->domGpu;
+        if (tbj_a619_smmu_switch_ttbr0(&s->smmuOps, &s->smmuInfo, target) != 0) {
+            IOLockUnlock(gCoreLock);
+            return 0u;
+        }
+        gActiveVm = vm;
     }
-    (void)tbj_a619_smmu_tlb_sync(&s->smmuOps, &s->smmuInfo, 0u);
+    uint32_t fence = tbj_a619_cp_submit_ibs(&s->cpSt, &s->cpOps, ib_iovas, ib_dwords, count);
     IOLockUnlock(gCoreLock);
+    return fence;
+}
+
+extern "C" int tbj_gpu_core_map_pages(uint64_t iova, IOMemoryDescriptor *mem,
+    uint64_t size, bool ro, bool wb, uint32_t sh) {
+    return tbj_gpu_core_vm_map_pages(nullptr, iova, mem, size, ro, wb, sh);
+}
+
+extern "C" void tbj_gpu_core_unmap_pages(uint64_t iova, uint64_t size) {
+    tbj_gpu_core_vm_unmap_pages(nullptr, iova, size);
 }
 
 extern "C" uint32_t tbj_gpu_core_submit(const uint64_t *ib_iovas,
     const uint32_t *ib_dwords, uint32_t count) {
-    if (!tbj_gpu_core_ready()) return 0u;
-    IOLockLock(gCoreLock);
-    ProbeState *s = gCoreState;
-    uint32_t fence = tbj_a619_cp_submit_ibs(&s->cpSt, &s->cpOps, ib_iovas, ib_dwords, count);
-    IOLockUnlock(gCoreLock);
-    return fence;
+    return tbj_gpu_core_vm_submit(nullptr, ib_iovas, ib_dwords, count);
 }
 
 extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {

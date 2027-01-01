@@ -16,6 +16,7 @@
 #define SMMU_GR1_CBA2R(n)       (0x800u + ((uint64_t)(n) << 2))
 
 #define SMMU_CB_SCTLR           0x000u
+#define SMMU_CB_RESUME          0x008u
 #define SMMU_CB_TCR2            0x010u
 #define SMMU_CB_TTBR0           0x020u
 #define SMMU_CB_TCR             0x030u
@@ -172,10 +173,13 @@ tbj_a619_smmu_map_4k_impl(const struct tbj_a619_smmu_ops *ops,
 			return -3;
 		}
 		memset(l2, 0, PT_PAGE_SIZE);
+		if (ops->dcache_clean != NULL) {
+			ops->dcache_clean(ops->ctx, l2, PT_PAGE_SIZE);
+		}
+		smmu_mb();
 		l1[l1_idx] = (l2_phys & PTE_ADDR_MASK) | PTE_TABLE | PTE_VALID;
 		if (ops->dcache_clean != NULL) {
 			ops->dcache_clean(ops->ctx, &l1[l1_idx], sizeof(uint64_t));
-			ops->dcache_clean(ops->ctx, l2, PT_PAGE_SIZE);
 		}
 	} else {
 		if (ops->pt_phys_to_virt == NULL) {
@@ -195,10 +199,13 @@ tbj_a619_smmu_map_4k_impl(const struct tbj_a619_smmu_ops *ops,
 			return -5;
 		}
 		memset(l3, 0, PT_PAGE_SIZE);
+		if (ops->dcache_clean != NULL) {
+			ops->dcache_clean(ops->ctx, l3, PT_PAGE_SIZE);
+		}
+		smmu_mb();
 		l2[l2_idx] = (l3_phys & PTE_ADDR_MASK) | PTE_TABLE | PTE_VALID;
 		if (ops->dcache_clean != NULL) {
 			ops->dcache_clean(ops->ctx, &l2[l2_idx], sizeof(uint64_t));
-			ops->dcache_clean(ops->ctx, l3, PT_PAGE_SIZE);
 		}
 	} else {
 		if (ops->pt_phys_to_virt == NULL) {
@@ -300,7 +307,7 @@ tbj_a619_smmu_attach(const struct tbj_a619_smmu_ops *ops,
 	}
 	ops->wr32(ops->ctx, gr1 + SMMU_GR1_CBA2R(dom->cb_index), SMMU_CBA2R_VA64);
 
-	/* Configure context bank page-table base & attributes (ASID = 0 in TTBR0[63:48]). */
+	/* Configure context bank page-table base & attributes (ASID in TTBR0[63:48]). */
 	ops->wr32(ops->ctx, cb + SMMU_CB_SCTLR, 0u);
 	ops->wr32(ops->ctx, cb + SMMU_CB_S1_MAIR0, SMMU_MAIR0_VALUE);
 	ops->wr32(ops->ctx, cb + SMMU_CB_TCR2,
@@ -308,12 +315,13 @@ tbj_a619_smmu_attach(const struct tbj_a619_smmu_ops *ops,
 	ops->wr32(ops->ctx, cb + SMMU_CB_TCR,
 	    SMMU_TCR_T0SZ_39BIT | SMMU_TCR_IRGN0_WBWA | SMMU_TCR_ORGN0_WBWA |
 	    SMMU_TCR_SH0_ISH | SMMU_TCR_TG0_4K | SMMU_TCR_EPD1);
-	ops->wr64(ops->ctx, cb + SMMU_CB_TTBR0, dom->l1_phys & PTE_ADDR_MASK);
+	uint64_t ttbr0 = ((uint64_t)dom->asid << 48) | (dom->l1_phys & PTE_ADDR_MASK);
+	ops->wr64(ops->ctx, cb + SMMU_CB_TTBR0, ttbr0);
 	smmu_mb();
 
-	/* Enable translation with fault reporting and halt-on-fault disabled. */
+	/* Enable translation with fault reporting and stall-on-fault disabled (CFCFG=0). */
 	ops->wr32(ops->ctx, cb + SMMU_CB_SCTLR,
-	    SMMU_SCTLR_M | SMMU_SCTLR_CFRE | SMMU_SCTLR_CFIE | SMMU_SCTLR_CFCFG);
+	    SMMU_SCTLR_M | SMMU_SCTLR_CFRE | SMMU_SCTLR_CFIE);
 	smmu_mb();
 
 	/* Route exact stream ID (no mask bits) to this context bank. */
@@ -324,12 +332,28 @@ tbj_a619_smmu_attach(const struct tbj_a619_smmu_ops *ops,
 	    SMMU_SMR_VALID | (dom->stream_id & 0xffffu));
 	smmu_mb();
 
-	return tbj_a619_smmu_tlb_sync(ops, info, dom->cb_index);
+	return tbj_a619_smmu_tlb_sync_asid(ops, info, dom->cb_index, dom->asid);
 }
 
 int
-tbj_a619_smmu_tlb_sync(const struct tbj_a619_smmu_ops *ops,
-    const struct tbj_a619_smmu_info *info, uint32_t cb_index)
+tbj_a619_smmu_switch_ttbr0(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info,
+    const struct tbj_a619_smmu_domain *dom)
+{
+	if (ops == NULL || ops->wr64 == NULL || info == NULL || dom == NULL ||
+	    dom->cb_index >= info->num_cb || dom->l1_phys == 0u) {
+		return -1;
+	}
+	uint64_t cb = cb_base(info, dom->cb_index);
+	uint64_t ttbr0 = ((uint64_t)dom->asid << 48) | (dom->l1_phys & PTE_ADDR_MASK);
+	ops->wr64(ops->ctx, cb + SMMU_CB_TTBR0, ttbr0);
+	smmu_mb();
+	return tbj_a619_smmu_tlb_sync_asid(ops, info, dom->cb_index, dom->asid);
+}
+
+int
+tbj_a619_smmu_tlb_sync_asid(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info, uint32_t cb_index, uint16_t asid)
 {
 	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL || info == NULL) {
 		return -1;
@@ -338,8 +362,7 @@ tbj_a619_smmu_tlb_sync(const struct tbj_a619_smmu_ops *ops,
 		return -2;
 	}
 	uint64_t cb = cb_base(info, cb_index);
-	/* ASID in TTBR0[63:48] is 0, so invalidate ASID 0 (not cb_index). */
-	ops->wr32(ops->ctx, cb + SMMU_CB_S1_TLBIASID, 0u);
+	ops->wr32(ops->ctx, cb + SMMU_CB_S1_TLBIASID, (uint32_t)asid);
 	smmu_mb();
 	ops->wr32(ops->ctx, cb + SMMU_CB_TLBSYNC, 0u);
 	smmu_mb();
@@ -352,6 +375,13 @@ tbj_a619_smmu_tlb_sync(const struct tbj_a619_smmu_ops *ops,
 		}
 	}
 	return -3;
+}
+
+int
+tbj_a619_smmu_tlb_sync(const struct tbj_a619_smmu_ops *ops,
+    const struct tbj_a619_smmu_info *info, uint32_t cb_index)
+{
+	return tbj_a619_smmu_tlb_sync_asid(ops, info, cb_index, 0u);
 }
 
 uint32_t
@@ -379,6 +409,11 @@ tbj_a619_smmu_read_clear_faults(const struct tbj_a619_smmu_ops *ops,
 	}
 	if (fsr != 0u) {
 		ops->wr32(ops->ctx, cb + SMMU_CB_FSR, fsr);
+		if ((fsr & (1u << 30)) != 0u) {
+			/* Terminate any stalled transaction (CB_RESUME TnR=1). */
+			ops->wr32(ops->ctx, cb + SMMU_CB_RESUME, 1u);
+		}
+		smmu_mb();
 	}
 	return fsr;
 }

@@ -34,6 +34,8 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void tbj_accel_static_init(void) __asm__("__GLOBAL__sub_I_TbjAdreno619Accel.cpp");
 void bootlog_stage(const char *stage) __attribute__((weak_import));
+void proc_selfname(char *buf, int size);
+int proc_selfpid(void);
 extern volatile int native_gpu_addon_files __attribute__((weak_import));
 extern volatile int native_gpu_addon_written __attribute__((weak_import));
 extern volatile int native_gpu_addon_same __attribute__((weak_import));
@@ -57,9 +59,9 @@ namespace {
 static constexpr uint32_t kTunnelMagic = 0x4e544e4cu; // "NTNL"
 static constexpr uint32_t kProbeSelector = 0xffffffffu;
 
-static constexpr uint32_t kMaxBos = 2048u;
+static constexpr uint32_t kMaxBos = 4096u;
 static constexpr uint32_t kMaxQueues = 64u;
-static constexpr uint64_t kWiredBudget = 640ull << 20; // conservative on 6 GiB DRAM
+static constexpr uint64_t kWiredBudget = 1536ull << 20; // 1.5 GiB across 6 GiB DRAM
 static constexpr uint64_t kMaxBoBytes = 256ull << 20;
 static constexpr uint64_t kPaLimit36Bit = 1ull << 36;
 static constexpr uint64_t kPaMask36Bit = 0x0000000ffffff000ull;
@@ -71,6 +73,8 @@ struct Bo {
     uint64_t iova;
     bool mapped;
     bool imported;
+    bool readOnly;
+    bool needsFlush;
     uint32_t cpuMapCount;
     uint32_t cpuToken;
     uint32_t lastFence;
@@ -163,10 +167,14 @@ public:
 
 private:
     task_t fTask;
+    UInt32 fType;
     IOLock *fLock;
+    void *fVm;
     Bo *fBos;
     bool fQueueBusy[kMaxQueues + 1];
     uint32_t fNextQueue;
+    uint32_t fLastSubmitFence;
+    uint32_t fLastFlushedFence;
     bool fAlive;
 
     Bo *boForLocked(uint64_t handle);
@@ -199,10 +207,14 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID,
         return false;
     }
     fTask = owningTask;
+    fType = type;
     fLock = nullptr;
+    fVm = nullptr;
     fBos = nullptr;
     memset(fQueueBusy, 0, sizeof(fQueueBusy));
     fNextQueue = 1u;
+    fLastSubmitFence = 0u;
+    fLastFlushedFence = 0u;
     fAlive = false;
     return true;
 }
@@ -216,7 +228,11 @@ bool AGXDeviceUserClient::start(IOService *provider) {
     }
     fLock = IOLockAlloc();
     fBos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * (kMaxBos + 1u)));
-    if (!fLock || !fBos) {
+    if (fType != 0x4148u) {
+        fVm = tbj_gpu_core_vm_create();
+    }
+    if (!fLock || !fBos || (fType != 0x4148u && !fVm)) {
+        if (fVm) { tbj_gpu_core_vm_destroy(fVm); fVm = nullptr; }
         if (fBos) { IOFree(fBos, sizeof(Bo) * (kMaxBos + 1u)); fBos = nullptr; }
         if (fLock) { IOLockFree(fLock); fLock = nullptr; }
         IOUserClient::stop(provider);
@@ -229,11 +245,19 @@ bool AGXDeviceUserClient::start(IOService *provider) {
 void AGXDeviceUserClient::stop(IOService *provider) {
     fAlive = false;
     releaseAllBos();
+    if (fVm) {
+        tbj_gpu_core_vm_destroy(fVm);
+        fVm = nullptr;
+    }
     IOUserClient::stop(provider);
 }
 
 void AGXDeviceUserClient::free(void) {
     releaseAllBos();
+    if (fVm) {
+        tbj_gpu_core_vm_destroy(fVm);
+        fVm = nullptr;
+    }
     if (fBos) {
         IOFree(fBos, sizeof(Bo) * (kMaxBos + 1u));
         fBos = nullptr;
@@ -263,7 +287,7 @@ void AGXDeviceUserClient::freeBoLocked(Bo &bo) {
         if (!bo.desc) return;
     }
     if (bo.mapped) {
-        tbj_gpu_core_unmap_pages(bo.iova, bo.bytes);
+        tbj_gpu_core_vm_unmap_pages(fVm, bo.iova, bo.bytes);
         bo.mapped = false;
     }
     IOMemoryDescriptor *desc = bo.desc;
@@ -281,6 +305,14 @@ void AGXDeviceUserClient::freeBoLocked(Bo &bo) {
 
 void AGXDeviceUserClient::releaseAllBos() {
     if (!fLock || !fBos) return;
+    // Drain all submissions from this client before unmapping any non-IB BOs.
+    IOLockLock(fLock);
+    uint32_t drainFence = fLastSubmitFence;
+    fLastSubmitFence = 0u;
+    IOLockUnlock(fLock);
+    if (drainFence != 0u) {
+        (void)tbj_gpu_core_wait_fence(drainFence, 2000000000ull);
+    }
     IOLockLock(fLock);
     for (uint32_t i = 1u; i <= kMaxBos; i++) {
         if (fBos[i].desc) {
@@ -421,6 +453,15 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const void *in, uint32_t inSize,
         return kIOReturnNoMemory;
     }
 
+    uint8_t *kva = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    // Turnip internal BOs rely on fresh allocations being zero-filled.
+    if (kva) {
+        memset(kva, 0, static_cast<size_t>(req.bytes));
+        if (!tbj_gpu_core_is_coherent()) {
+            tbj_gpu_core_flush_desc(desc, req.bytes);
+        }
+    }
+
     IOLockLock(fLock);
     uint64_t handle = 0;
     for (uint32_t i = 1u; i <= kMaxBos; i++) {
@@ -436,7 +477,7 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const void *in, uint32_t inSize,
     Bo &bo = fBos[handle];
     memset(&bo, 0, sizeof(bo));
     bo.desc = desc;
-    bo.kva = static_cast<uint8_t *>(desc->getBytesNoCopy());
+    bo.kva = kva;
     bo.bytes = req.bytes;
     IOLockUnlock(fLock);
 
@@ -460,21 +501,39 @@ IOReturn AGXDeviceUserClient::doBoImport(const void *in, uint32_t inSize,
     if (!wiredTake(req.bytes)) return kIOReturnNoMemory;
 
     task_t task = fTask ? fTask : current_task();
+    bool readOnly = false;
+    IOOptionBits rwOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
+        static_cast<IOOptionBits>(kIOMemoryMapperNone);
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(
         static_cast<mach_vm_address_t>(req.address),
-        static_cast<mach_vm_size_t>(req.bytes), kIODirectionInOut, task);
+        static_cast<mach_vm_size_t>(req.bytes),
+        rwOpts | static_cast<IOOptionBits>(kIOMemoryPersistent), task);
+    if (!desc) {
+        desc = IOMemoryDescriptor::withAddressRange(
+            static_cast<mach_vm_address_t>(req.address),
+            static_cast<mach_vm_size_t>(req.bytes), rwOpts, task);
+    }
     bool prepared = (desc && desc->prepare() == kIOReturnSuccess);
     if (!prepared) {
         if (desc) desc->release();
+        IOOptionBits roOpts = static_cast<IOOptionBits>(kIODirectionOut) |
+            static_cast<IOOptionBits>(kIOMemoryMapperNone);
         desc = IOMemoryDescriptor::withAddressRange(
             static_cast<mach_vm_address_t>(req.address),
-            static_cast<mach_vm_size_t>(req.bytes), kIODirectionOut, task);
+            static_cast<mach_vm_size_t>(req.bytes),
+            roOpts | static_cast<IOOptionBits>(kIOMemoryPersistent), task);
+        if (!desc) {
+            desc = IOMemoryDescriptor::withAddressRange(
+                static_cast<mach_vm_address_t>(req.address),
+                static_cast<mach_vm_size_t>(req.bytes), roOpts, task);
+        }
         prepared = (desc && desc->prepare() == kIOReturnSuccess);
         if (!prepared) {
             if (desc) desc->release();
             wiredGive(req.bytes);
             return kIOReturnBadArgument;
         }
+        readOnly = true;
     }
     if (!checkDescPa36(desc, req.bytes)) {
         desc->complete();
@@ -500,6 +559,7 @@ IOReturn AGXDeviceUserClient::doBoImport(const void *in, uint32_t inSize,
     bo.desc = desc;
     bo.bytes = req.bytes;
     bo.imported = true;
+    bo.readOnly = readOnly;
     IOLockUnlock(fLock);
 
     uint32_t impN = __atomic_add_fetch(&gImportCount, 1u, __ATOMIC_RELAXED);
@@ -533,23 +593,42 @@ IOReturn AGXDeviceUserClient::doBoMap(const void *in, uint32_t inSize,
     IOLockLock(fLock);
     Bo *bo = boForLocked(req.handle);
     if (!bo) { IOLockUnlock(fLock); return kIOReturnBadArgument; }
-    if (bo->mapped) { IOLockUnlock(fLock); return kIOReturnExclusiveAccess; }
+    if (bo->mapped) { IOLockUnlock(fLock); return kIOReturnBusy; }
     if ((req.iova & 0xfffull) != 0 || req.iova < info.va_start ||
         req.iova - info.va_start + bo->bytes > info.va_size) {
         IOLockUnlock(fLock);
         return kIOReturnBadArgument;
     }
+    // Reject overlapping GPU VA mappings within the same client address space.
+    uint64_t reqEnd = req.iova + bo->bytes;
+    for (uint32_t i = 1u; i <= kMaxBos; i++) {
+        const Bo &other = fBos[i];
+        if (other.desc && other.mapped) {
+            uint64_t oEnd = other.iova + other.bytes;
+            if (req.iova < oEnd && other.iova < reqEnd) {
+                IOLockUnlock(fLock);
+                return kIOReturnBusy;
+            }
+        }
+    }
+    // Match upstream NativeAdrenoUserClient::mapBo: owned BOs and read-only imports
+    // use WB-IS IO-coherent PTEs; writable imported IOSurfaces use NC (wb=0, sh=2)
+    // with explicit CPU cache maintenance around submit/wait to avoid sysmem WB-IS
+    // cache-clean hangs and ensure GOP CPU copy observes fresh DRAM pixels.
+    uint32_t perms = bo->readOnly ? (req.permissions & ~2u) : req.permissions;
+    bool writableImport = bo->imported && ((perms & 2u) != 0);
     bool hwCoh = tbj_gpu_core_is_coherent();
-    bool wb = hwCoh ? true : false;
-    uint32_t sh = hwCoh ? 3u : 2u;
-    int rc = tbj_gpu_core_map_pages(req.iova, bo->desc, bo->bytes,
-        (req.permissions & 2u) == 0, wb, sh);
+    bool wb = writableImport ? false : (hwCoh ? true : false);
+    uint32_t sh = writableImport ? 2u : (hwCoh ? 3u : 2u);
+    int rc = tbj_gpu_core_vm_map_pages(fVm, req.iova, bo->desc, bo->bytes,
+        (perms & 2u) == 0, wb, sh);
     if (rc != 0) {
         IOLockUnlock(fLock);
         return kIOReturnError;
     }
     bo->iova = req.iova;
     bo->mapped = true;
+    bo->needsFlush = writableImport || !hwCoh;
     IOLockUnlock(fLock);
 
     NativeAdrenoAbiBoMapReply reply = { req.iova };
@@ -620,7 +699,7 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
             IOLockUnlock(fLock);
             return kIOReturnBadArgument;
         }
-        if (bo->imported) {
+        if (bo->imported && !bo->needsFlush && !tbj_gpu_core_is_coherent()) {
             tbj_gpu_core_flush_desc(bo->desc, bo->bytes);
         }
         ibIovas[i] = iova;
@@ -636,27 +715,26 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
             IOLockUnlock(fLock);
             return kIOReturnBadArgument;
         }
-        if (bo->imported &&
+        if (bo->imported && !bo->needsFlush && !tbj_gpu_core_is_coherent() &&
             (mode == NativeAdrenoScopedImportRead || mode == NativeAdrenoScopedImportReadWrite)) {
             tbj_gpu_core_flush_desc(bo->desc, bo->bytes);
         }
     }
 
-    // If hardware IO-coherence is absent, clean+invalidate all mapped BOs before submission
-    // so GPU never reads stale DRAM for cached CPU-written buffers or imported IOSurfaces.
-    if (!tbj_gpu_core_is_coherent()) {
-        for (uint32_t i = 1u; i <= kMaxBos; i++) {
-            if (fBos[i].desc && fBos[i].mapped) {
-                tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
-            }
+    // Maintain CPU caches for any non-coherent mapped BOs (writable imported IOSurfaces,
+    // or all BOs if IO-coherence was not proven) before submission.
+    for (uint32_t i = 1u; i <= kMaxBos; i++) {
+        if (fBos[i].desc && fBos[i].mapped && fBos[i].needsFlush) {
+            tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
         }
     }
 
-    uint32_t fence = tbj_gpu_core_submit(ibIovas, ibDwords, bufferCount);
+    uint32_t fence = tbj_gpu_core_vm_submit(fVm, ibIovas, ibDwords, bufferCount);
     if (fence == 0) {
         IOLockUnlock(fLock);
         return kIOReturnError;
     }
+    fLastSubmitFence = fence;
     for (uint32_t i = 0; i < bufferCount + importCount; i++) {
         uint64_t handle = 0;
         __builtin_memcpy(&handle, bufs + 24u * i, 8u);
@@ -666,48 +744,6 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
     IOLockUnlock(fLock);
 
     uint32_t subN = __atomic_add_fetch(&gSubmitCount, 1u, __ATOMIC_RELAXED);
-    if (subN == 2u) {
-        IOLockLock(fLock);
-        uint64_t handle = 0, iova = 0, bytes = 0;
-        __builtin_memcpy(&handle, bufs + 0u, 8u);
-        __builtin_memcpy(&iova, bufs + 8u, 8u);
-        __builtin_memcpy(&bytes, bufs + 16u, 8u);
-        Bo *bo = boForLocked(handle);
-        if (bo && bo->kva) {
-            const uint32_t *dw = reinterpret_cast<const uint32_t *>(bo->kva + (iova - bo->iova));
-            uint32_t tot = static_cast<uint32_t>(bytes >> 2);
-            uint32_t lim = tot < 0x120u ? tot : 0x120u;
-            uint32_t idx = 0u;
-            while (idx < lim) {
-                uint32_t hdr = dw[idx];
-                uint32_t type = hdr >> 28;
-                if (type == 4u) {
-                    uint32_t cnt = hdr & 0x7fu;
-                    idx += 1u + cnt;
-                } else if (type == 7u) {
-                    uint32_t op = (hdr >> 16) & 0x7fu;
-                    uint32_t cnt = hdr & 0x3fffu;
-                    uint32_t p0 = (idx + 1u < tot) ? dw[idx + 1u] : 0u;
-                    uint32_t p1 = (idx + 2u < tot) ? dw[idx + 2u] : 0u;
-                    char pline[128];
-                    snprintf(pline, sizeof(pline),
-                        "tbj-gpu: s4c pkt7 @%#x hdr=%08x op=%#x cnt=%u p=%08x %08x",
-                        idx, hdr, op, cnt, p0, p1);
-                    accelLog(pline);
-                    idx += 1u + cnt;
-                } else {
-                    char pline[128];
-                    snprintf(pline, sizeof(pline),
-                        "tbj-gpu: s4c BAD @%#x hdr=%08x next=%08x %08x",
-                        idx, hdr, (idx + 1u < tot) ? dw[idx + 1u] : 0u,
-                        (idx + 2u < tot) ? dw[idx + 2u] : 0u);
-                    accelLog(pline);
-                    break;
-                }
-            }
-        }
-        IOLockUnlock(fLock);
-    }
     if (subN <= 5u || subN == 10u || subN == 25u || subN == 50u || subN == 100u || subN == 200u) {
         char sline[96];
         snprintf(sline, sizeof(sline), "tbj-gpu: s4c sub #%u fence=%u ibs=%u imp=%u",
@@ -725,12 +761,16 @@ IOReturn AGXDeviceUserClient::doWaitFence(const void *in, uint32_t inSize) {
     NativeAdrenoAbiWaitFence req;
     __builtin_memcpy(&req, in, sizeof(req));
     if (req.fence == 0) return kIOReturnSuccess;
-    bool done = tbj_gpu_core_wait_fence(static_cast<uint32_t>(req.fence), req.timeout_ns);
-    if (done && !tbj_gpu_core_is_coherent() && fLock && fBos) {
+    uint32_t reqFence = static_cast<uint32_t>(req.fence);
+    bool done = tbj_gpu_core_wait_fence(reqFence, req.timeout_ns);
+    if (done && fLock && fBos) {
         IOLockLock(fLock);
-        for (uint32_t i = 1u; i <= kMaxBos; i++) {
-            if (fBos[i].desc && fBos[i].mapped) {
-                tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
+        if (static_cast<int32_t>(reqFence - fLastFlushedFence) > 0) {
+            fLastFlushedFence = reqFence;
+            for (uint32_t i = 1u; i <= kMaxBos; i++) {
+                if (fBos[i].desc && fBos[i].mapped && fBos[i].needsFlush) {
+                    tbj_gpu_core_flush_desc(fBos[i].desc, fBos[i].bytes);
+                }
             }
         }
         IOLockUnlock(fLock);
@@ -930,9 +970,12 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
         return kIOReturnUnsupported;
     }
     uint32_t n = __atomic_add_fetch(&gOpenCount, 1u, __ATOMIC_RELAXED);
-    if (n <= 12u) {
-        char line[96];
-        snprintf(line, sizeof(line), "tbj-gpu: s4a %s open #%u type=%#x", tag, n, type);
+    if (n <= 16u) {
+        char pname[32] = {};
+        proc_selfname(pname, sizeof(pname));
+        char line[128];
+        snprintf(line, sizeof(line), "tbj-gpu: s4a %s open #%u type=%#x proc=%s[%d]",
+            tag, n, type, pname, proc_selfpid());
         accelLog(line);
     }
     AGXDeviceUserClient *uc = OSTypeAlloc(AGXDeviceUserClient);

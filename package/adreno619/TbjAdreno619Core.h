@@ -20,13 +20,24 @@ bool tbj_gpu_core_is_coherent(void);
 void tbj_gpu_core_get_params(void *out);            /* NativeAdrenoAbiParams * */
 void tbj_gpu_core_get_device_info(void *out);       /* NativeAdrenoAbiDeviceInfo * */
 
-/* Map [iova, iova+size) of a prepared descriptor into GPU CB0.
+/* Per-client isolated GPU SMMU page table (TTBR0 switched on submit). */
+void *tbj_gpu_core_vm_create(void);
+void tbj_gpu_core_vm_destroy(void *vm);
+
+/* Map/unmap [iova, iova+size) of a prepared descriptor into a client VM (or kernel CB0 if vm == NULL).
  * ro: read-only PTE; wb: write-back (vs non-cacheable); sh: 2 outer / 3 inner. */
+int tbj_gpu_core_vm_map_pages(void *vm, uint64_t iova, IOMemoryDescriptor *mem, uint64_t size,
+    bool ro, bool wb, uint32_t sh);
+void tbj_gpu_core_vm_unmap_pages(void *vm, uint64_t iova, uint64_t size);
+
+/* Submit `count` indirect buffers under `vm` (switches TTBR0 while idle if needed). */
+uint32_t tbj_gpu_core_vm_submit(void *vm, const uint64_t *ib_iovas,
+    const uint32_t *ib_dwords, uint32_t count);
+
+/* Kernel CB0 convenience wrappers (used by boot-time selftests). */
 int tbj_gpu_core_map_pages(uint64_t iova, IOMemoryDescriptor *mem, uint64_t size,
     bool ro, bool wb, uint32_t sh);
 void tbj_gpu_core_unmap_pages(uint64_t iova, uint64_t size);
-
-/* Submit `count` indirect buffers; returns a nonzero fence, or 0 on failure. */
 uint32_t tbj_gpu_core_submit(const uint64_t *ib_iovas, const uint32_t *ib_dwords, uint32_t count);
 
 /* Poll the fence until retired or the timeout expires (ns; 0 = poll once). */
