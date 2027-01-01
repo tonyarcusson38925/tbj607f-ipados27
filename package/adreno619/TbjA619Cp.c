@@ -100,6 +100,14 @@ tbj_a619_cp_hw_init_a619(const struct tbj_a619_cp_ops *ops)
 	cp_wr(ops, 0x0010u, 0x3u);        /* RBBM_VBIF_CLIENT_QOS_CNTL */
 	cp_wr(ops, 0x050bu, 0xffffffffu); /* RBBM_PERFCTR_GPU_BUSY_MASKED */
 
+	/* UCHE trap base (Linux a6xx_gpu.c:1274-1276, uche_trap_base for A619). */
+	cp_wr(ops, 0x0e05u, 0xffffffc0u); /* UCHE_WRITE_RANGE_MAX_LO */
+	cp_wr(ops, 0x0e06u, 0x0001ffffu);
+	cp_wr(ops, 0x0e07u, 0xfffff000u); /* UCHE_WRITE_THRU_BASE_LO */
+	cp_wr(ops, 0x0e08u, 0x0001ffffu);
+	cp_wr(ops, 0x0e09u, 0xfffff000u); /* UCHE_TRAP_BASE_LO */
+	cp_wr(ops, 0x0e0au, 0x0001ffffu);
+
 	/* GMEM 512 KiB @ [0x100000, 0x17ffff]. */
 	cp_wr(ops, 0x0e0bu, 0x00100000u); /* UCHE_GMEM_RANGE_MIN_LO */
 	cp_wr(ops, 0x0e0cu, 0x0u);
@@ -115,6 +123,8 @@ tbj_a619_cp_hw_init_a619(const struct tbj_a619_cp_ops *ops)
 
 	cp_wr(ops, 0x9e00u, TBJ_A619_PRIM_FIFO_THRESHOLD); /* PC_DBG_ECO_CNTL */
 	cp_wr(ops, 0x098du, 0x1u);        /* CP_AHB_CNTL */
+	cp_wr(ops, 0x0500u, 0x1u);        /* RBBM_PERFCTR_CNTL */
+	cp_wr(ops, 0x08d0u, 0x0u);        /* CP_PERFCTR_CP_SEL(0) */
 	cp_wr(ops, 0x001fu, (1u << 30) | 0x3fffffu); /* RBBM_INTERFACE_HANG_INT_CNTL */
 	cp_wr(ops, 0x0e19u, (1u << 7) | 0x1u);       /* UCHE_CLIENT_PF */
 	cp_mb();

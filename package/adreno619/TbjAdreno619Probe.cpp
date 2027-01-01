@@ -542,10 +542,10 @@ void gpuProbeThread(void *, wait_result_t) {
     // 3b: Diagnostic TZ SCM probe (non-blocking — proceeds straight to bring-up).
     uint64_t rA = 0, rB = 0, rC = 0, rD = 0;
     gZapFnidBase = 0x42000000u;
-    int sA = smcArm64(s, 0xc2000601u, 1u, 0x0201u, 0u, 0u, &rA);
-    int sB = smcArm64(s, 0x42000601u, 1u, 0x0201u, 0u, 0u, &rB);
-    int sC = smcArm64(s, 0xc2000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &rC);
-    int sD = smcArm64(s, 0x42000207u, 1u, 1u, 0u, 0u, &rD);
+    int sA = smcArm64(s, 0x02000201u, 1u, 0u, 0u, 0u, &rA);
+    int sB = smcArm64(s, 0x42000201u, 1u, 0u, 0u, 0u, &rB);
+    int sC = smcArm64(s, 0x42000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &rC);
+    int sD = smcArm64(s, 0xc2000207u, 1u, 1u, 0u, 0u, &rD);
     snprintf(line, sizeof(line),
         "tbj-gpu: s3 flags=%#x scm(c2)=%d/%#llx (42)=%d/%#llx p13(c2)=%d/%#llx p1=%d/%#llx",
         flags,
@@ -566,18 +566,27 @@ void gpuProbeThread(void *, wait_result_t) {
         freeProbeState(s);
         return;
     }
-    if (sqeFwLen > s->sqeBuf.size) {
-        gpuLog("tbj-gpu: s3 sqeFw too large");
+    if (sqeFwLen <= 4u || (sqeFwLen - 4u) > s->sqeBuf.size) {
+        gpuLog("tbj-gpu: s3 sqeFw bad size");
         freeProbeState(s);
         return;
     }
-    memcpy(s->sqeBuf.va, sqeFw, sqeFwLen);
+    // Linux adreno_gpu.c:658 strips a 4-byte file header before the SQE blob.
+    const uint8_t *sqeBody = static_cast<const uint8_t *>(sqeFw) + 4u;
+    size_t sqeBodyLen = sqeFwLen - 4u;
+    uint32_t sqeVer = static_cast<uint32_t>(sqeBody[0]) |
+        (static_cast<uint32_t>(sqeBody[1]) << 8) |
+        (static_cast<uint32_t>(sqeBody[2]) << 16) |
+        (static_cast<uint32_t>(sqeBody[3]) << 24);
+    memcpy(s->sqeBuf.va, sqeBody, sqeBodyLen);
     cleanToPoc(s->sqeBuf.va, s->sqeBuf.size);
-    snprintf(line, sizeof(line), "tbj-gpu: s3 dma pt=%#llx hfi=%#llx meta=%#llx sqe=%#llx",
+    snprintf(line, sizeof(line),
+        "tbj-gpu: s3 dma pt=%#llx hfi=%#llx meta=%#llx sqe=%#llx sqe_ver=%#x len=%zu",
         static_cast<unsigned long long>(s->ptPool.phys),
         static_cast<unsigned long long>(s->hfiBuf.phys),
         static_cast<unsigned long long>(s->zapMeta.phys),
-        static_cast<unsigned long long>(s->sqeBuf.phys));
+        static_cast<unsigned long long>(s->sqeBuf.phys),
+        sqeVer, sqeBodyLen);
     gpuLog(line);
 
     // 3d: Attach adreno_smmu CB1 (GMU SID 5) and CB0 (GPU SID 0).
@@ -737,6 +746,10 @@ void gpuProbeThread(void *, wait_result_t) {
     gpuLog(line);
     if (rc != 0) {
         logSmmuFaults(&smmuOps, &s->smmuInfo, "cp_me_init");
+        mmioWr32(s, TBJ_GPU_BASE + (0x0908u << 2), 0u); /* CPdebug_PC (clear/latch) */
+        uint32_t sqePc = mmioRd32(s, TBJ_GPU_BASE + (0x0909u << 2));
+        snprintf(line, sizeof(line), "tbj-gpu: cp_me_init sqe_pc=%#x", sqePc);
+        gpuLog(line);
         return;
     }
 
