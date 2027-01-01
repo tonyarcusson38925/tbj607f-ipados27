@@ -1027,19 +1027,29 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
         bool done = tbj_a619_cp_fence_done(&s->cpSt, &s->cpOps, fence);
         IOLockUnlock(gCoreLock);
         if (done) return true;
-        if (timeout_ns == 0ull) return false;
-
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now, &curNs);
-        if (curNs - startNs >= timeout_ns) {
-            if (timeout_ns >= 1000000000ull) {
-                IOLockLock(gCoreLock);
+        if (timeout_ns == 0ull || (curNs - startNs) >= timeout_ns) {
+            static uint32_t gStallFence = 0u;
+            static uint32_t gStallPolls = 0u;
+            bool shouldDump = (timeout_ns >= 1000000000ull);
+            IOLockLock(gCoreLock);
+            if (fence == gStallFence) {
+                gStallPolls++;
+            } else {
+                gStallFence = fence;
+                gStallPolls = 1u;
+            }
+            if (gStallPolls == 5u || gStallPolls == 25u) shouldDump = true;
+            if (shouldDump) {
                 gCoreFaults++;
                 ProbeState *s2 = gCoreState;
-                char line[192];
+                char line[224];
                 snprintf(line, sizeof(line),
-                    "tbj-gpu: fault fence=%u hw=%#x int=%#x prot=%#x ib1=%#x_%08x rem=%#x rbbm=%#x rint=%#x",
-                    fence,
+                    "tbj-gpu: fault fence=%u poll=%u rp=%u/%u hw=%#x int=%#x prot=%#x ib1=%#x_%08x rem=%#x rbbm=%#x rint=%#x",
+                    fence, gStallPolls,
+                    mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)),
+                    mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_RB_WPTR << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_HW_FAULT << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_INTERRUPT_STATUS << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_PROTECT_STATUS << 2)),
@@ -1050,8 +1060,8 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)));
                 gpuLog(line);
                 logSmmuFaults(&s2->smmuOps, &s2->smmuInfo, "wait_timeout");
-                IOLockUnlock(gCoreLock);
             }
+            IOLockUnlock(gCoreLock);
             return false;
         }
         if (spin < 16u) {
