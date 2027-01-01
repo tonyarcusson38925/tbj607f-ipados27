@@ -71,7 +71,7 @@ struct Bo {
     uint64_t iova;
     bool mapped;
     bool imported;
-    bool cpuMapped;
+    uint32_t cpuMapCount;
     uint32_t cpuToken;
     uint32_t lastFence;
     uint32_t metaBytes;
@@ -251,6 +251,10 @@ void AGXDeviceUserClient::freeBoLocked(Bo &bo) {
     IOMemoryDescriptor *desc = bo.desc;
     uint64_t bytes = bo.bytes;
     memset(&bo, 0, sizeof(bo));
+    // Tear down any remaining user mappings before completing/releasing the descriptor.
+    if (fLock) IOLockUnlock(fLock);
+    while (removeMappingForDescriptor(desc)) {}
+    if (fLock) IOLockLock(fLock);
     // Both alloc'd and imported BOs are stored only after prepare() succeeds.
     desc->complete();
     desc->release();
@@ -286,8 +290,8 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
     IOLockLock(fLock);
     for (uint32_t i = 1u; i <= kMaxBos; i++) {
         Bo &bo = fBos[i];
-        if (bo.desc && !bo.imported && bo.cpuMapped && bo.cpuToken == type) {
-            if (options) *options = kIOMapAnywhere;
+        if (bo.desc && !bo.imported && bo.cpuMapCount > 0 && bo.cpuToken == type) {
+            if (options) *options = kIOMapAnywhere | kIOMapWriteCombineCache;
             if (memory) {
                 bo.desc->retain();
                 *memory = bo.desc;
@@ -746,12 +750,14 @@ IOReturn AGXDeviceUserClient::doBoCpuMap(const void *in, uint32_t inSize,
     __builtin_memcpy(&req, in, sizeof(req));
     IOLockLock(fLock);
     Bo *bo = boForLocked(req.handle);
-    if (!bo || bo->imported || bo->cpuMapped) {
+    if (!bo || bo->imported) {
         IOLockUnlock(fLock);
         return kIOReturnBadArgument;
     }
-    bo->cpuMapped = true;
-    bo->cpuToken = 0x10000u + static_cast<uint32_t>(req.handle);
+    if (bo->cpuMapCount == 0) {
+        bo->cpuToken = 0x10000u + static_cast<uint32_t>(req.handle);
+    }
+    bo->cpuMapCount++;
     NativeAdrenoAbiBoCpuMapReply reply = {};
     reply.token = bo->cpuToken;
     reply.bytes = bo->bytes;
@@ -766,12 +772,14 @@ IOReturn AGXDeviceUserClient::doBoCpuUnmap(const void *in, uint32_t inSize) {
     __builtin_memcpy(&req, in, sizeof(req));
     IOLockLock(fLock);
     Bo *bo = boForLocked(req.handle);
-    if (!bo || !bo->cpuMapped || bo->cpuToken != req.token) {
+    if (!bo || bo->cpuMapCount == 0 || bo->cpuToken != req.token) {
         IOLockUnlock(fLock);
         return kIOReturnBadArgument;
     }
-    bo->cpuMapped = false;
-    bo->cpuToken = 0;
+    bo->cpuMapCount--;
+    if (bo->cpuMapCount == 0) {
+        bo->cpuToken = 0;
+    }
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
 }
@@ -887,6 +895,7 @@ extern "C" void tbj_adreno619_publish_services(void) {
         accel->setProperty("MetalPluginName", addon ? "NativeAdrenoMetal" : "");
         if (addon) {
             accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalPlugin");
+            accel->setProperty("NativeSandboxGrantProcess", "backboardd");
         }
         if (accel->attach(platform)) {
             if (accel->start(platform)) {
