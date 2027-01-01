@@ -312,14 +312,14 @@ uint32_t touchMs() {
     return static_cast<uint32_t>(mach_absolute_time() / ((f ? f : 19200000ULL) / 1000ULL));
 }
 
-// Publish fingers rotated 180 deg ("-1 0 1 0 -1 1") matching panel@0 rotation = <180>.
+// GOP cont_splash matches raw panel coordinates (no 180 deg rotation; verified live on run33-cs0-6g-smp-gui).
 void publish(unsigned count, const hx_point *p) {
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
     for (unsigned i = 0; i < count && i < 12; ++i) {
-        int rx = 0, ry = 0;
-        tb_apply_180_rotation(p[i].x, p[i].y, HX_X_MAX, HX_Y_MAX, &rx, &ry);
+        int rx = p[i].x < 0 ? 0 : (p[i].x > HX_X_MAX ? HX_X_MAX : p[i].x);
+        int ry = p[i].y < 0 ? 0 : (p[i].y > HX_Y_MAX ? HX_Y_MAX : p[i].y);
         native_touch_xs[i] = rx * 30480 / HX_X_MAX;
         native_touch_ys[i] = ry * 20320 / HX_Y_MAX;
         native_touch_ids[i] = p[i].slot;
@@ -480,6 +480,7 @@ static void touchThread(void *, wait_result_t) {
     if (native_touch_error) {
         touchLog(native_touch_rows[0]);
         touchLog(native_touch_rows[1]);
+        touchLog(native_touch_rows[2]);
     }
 }
 

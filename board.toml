@@ -42,6 +42,7 @@ archives = [
   "component:RamBlock",
   "component:AppleKeyStoreState",
   "build-link-stubs.py",
+  "device:scripts/build-qcom-usb-debug.py",
   "build-tbj607f-gop-27.py",
 ]
 

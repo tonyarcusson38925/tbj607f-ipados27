@@ -54,3 +54,8 @@ t970-dram-extend.patch
 t970-dram-holes.patch
 t970-shutdown-failsafe.patch
 t970-shutdown-readonly-system.patch
+
+# Run #34: 16-bit hardware ASIDs (eliminates 8-bit PLRU wrap past 255 processes) + QcomXnuUsbDebug SM7225 console/worker:
+tbj607f-16bit-asid.patch
+t970-qcom-usb-debug-console.patch
+t970-qcom-usb-debug-worker.patch

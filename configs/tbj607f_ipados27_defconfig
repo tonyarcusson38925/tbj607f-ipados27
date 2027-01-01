@@ -29,8 +29,8 @@ CONFIG_XNU_OWNER_DATA_VOLUME_UUID="E5A002FB-2626-4233-9674-245294218A80"
 # Display (Stage 2: NativeLegacyDisplay over simple framebuffer @ 0xa0000000) & USB early debug log
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a -Wl,-force_load,{tree}/build/sheng-source-storage/libShengSourceStorage.a"
-# QcomXnuUsbDebug is omitted until the driver submodule is vendored.
-CONFIG_XNU_QCOM_USB_DEBUG=n
+# QcomXnuUsbDebug (SM7225 DWC3 0x0a600000, SMMU SID 0x540; leave t970-qud-resume=1 OFF on first boot).
+CONFIG_XNU_QCOM_USB_DEBUG=y
 CONFIG_XNU_ARM_DT_PLATFORM=y
 CONFIG_XNU_ARMCPU=y
 

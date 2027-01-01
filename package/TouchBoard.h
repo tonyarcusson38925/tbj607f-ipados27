@@ -10,12 +10,11 @@
 #define TBJ607F_TOUCH_BOARD_H
 #include <stdint.h>
 
-// Chip select discrepancy documented in docs/TBJ607F-HW-SPEC.md §4.2:
-//   - Vendor live DT (himax_ts@1) and HARDWARE.md record CS = 1 (default).
-//   - Mainline DTS (touch@0) defines reg = <0>.
-// Override at compile time with -DTBJ607F_TOUCH_CS=0 if hardware probing requires CS0.
+// Chip select (verified against tbj607f-fedora working mainline DT `touch@0 { reg = <0>; }`;
+// Run #33 with CS=1 failed hx_identify with HX_ERR_SAFE -60 because gpio57 is CS0 on qup02).
+// Override at compile time with -DTBJ607F_TOUCH_CS=1 if a board revision uses CS1.
 #ifndef TBJ607F_TOUCH_CS
-#define TBJ607F_TOUCH_CS 1
+#define TBJ607F_TOUCH_CS 0
 #endif
 
 // QUPv3_0 SE2 SPI (spi@888000, size 0x4000) under geniqup@8c0000 (size 0x2000), GIC_SPI 603.

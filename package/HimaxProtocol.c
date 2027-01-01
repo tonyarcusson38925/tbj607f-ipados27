@@ -176,7 +176,8 @@ static int sense_off(struct hx_chip *c, int detect) {
         }
     }
     for (c->safe_tries = 0; c->safe_tries < 6; ++c->safe_tries) {
-        if ((r = write1(c, HX_CMD_PSW_LB, 0x27)) || (r = write1(c, HX_CMD_PSW_UB, 0x95))) return r;
+        if ((r = write1(c, HX_CMD_PSW_LB, 0x27)) || (r = write1(c, HX_CMD_PSW_UB, 0x95)) ||
+            (r = write1(c, HX_CMD_PSW_LB, 0x27)) || (r = write1(c, HX_CMD_PSW_UB, 0x95))) return r;
         if ((r = hx_reg_read32(c, HX_REG_CENTRAL_STATE, &c->state))) return r;
         if ((c->state & 0xff) == HX_STATE_SAFE) {
             if ((r = hx_reg_write32(c, HX_REG_TCON_RST, 0))) return r;
