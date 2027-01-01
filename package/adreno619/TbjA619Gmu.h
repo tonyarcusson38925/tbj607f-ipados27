@@ -105,7 +105,11 @@ extern "C" {
 /* HFI queue constants (Linux drivers/gpu/drm/msm/adreno/a6xx_hfi.h) */
 #define TBJ_HFI_COMMAND_QUEUE           0u
 #define TBJ_HFI_RESPONSE_QUEUE          1u
-#define TBJ_HFI_NUM_QUEUES              2u
+#define TBJ_HFI_DEBUG_QUEUE             2u
+#define TBJ_HFI_NUM_QUEUES              3u
+#define TBJ_HFI_LEGACY_CMD_ID           0u
+#define TBJ_HFI_LEGACY_RSP_ID           4u
+#define TBJ_HFI_LEGACY_DBG_ID           5u
 #define TBJ_HFI_QUEUE_WORDS             1024u   /* 4 KiB ring per queue */
 
 #define TBJ_HFI_MSG_CMD                 0u
@@ -164,6 +168,7 @@ struct tbj_a619_gmu_state {
 	uint32_t last_init_res; /* diagnostic CM3_FW_INIT_RESULT readback */
 	uint32_t last_intr_info;/* diagnostic GMU2HOST_INTR_INFO readback */
 	uint32_t last_pwr_st;   /* diagnostic SPTPRAC_PWR_CLK_STATUS readback */
+	uint32_t last_hfi_st;   /* diagnostic HFI_CTRL_STATUS readback */
 	void *hfi_virt;         /* coherent/cleaned buffer >= TBJ_A619_HFI_BUF_BYTES */
 	uint32_t hfi_iova;      /* 32-bit GMU IOVA inside adreno_smmu CB1 (SID 5) */
 	struct tbj_hfi_qhdr *cmd_hdr;

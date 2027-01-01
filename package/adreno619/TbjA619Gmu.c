@@ -130,22 +130,26 @@ tbj_a619_gmu_hfi_init(struct tbj_a619_gmu_state *st,
 	uint8_t *buf = (uint8_t *)hfi_virt;
 	struct tbj_hfi_qtbl_hdr *tbl = (struct tbj_hfi_qtbl_hdr *)buf;
 	struct tbj_hfi_qhdr *qhdrs = (struct tbj_hfi_qhdr *)(buf + sizeof(*tbl));
-	/* Ring data starts at offset 4096 (cmd) and 8192 (rsp). */
+	/* Ring data starts at offset 4096 (cmd), 8192 (rsp), 12288 (dbg). */
 	const uint32_t cmd_off = 4096u;
 	const uint32_t rsp_off = 8192u;
+	const uint32_t dbg_off = 12288u;
 
-	/* Queue table size in dwords = headers only (a6xx_hfi.c:1070-1075). */
+	/*
+	 * Linux a6xx_hfi.c:1074 stores the queue-table size in bytes,
+	 * not dwords; qhdr offsets remain dwords.
+	 */
 	tbl->version = 0u;
-	tbl->size = (uint32_t)((sizeof(*tbl) + TBJ_HFI_NUM_QUEUES * sizeof(struct tbj_hfi_qhdr)) >> 2);
+	tbl->size = (uint32_t)(sizeof(*tbl) + TBJ_HFI_NUM_QUEUES * sizeof(struct tbj_hfi_qhdr));
 	tbl->qhdr0_offset = (uint32_t)(sizeof(*tbl) >> 2);
 	tbl->qhdr_size = (uint32_t)(sizeof(struct tbj_hfi_qhdr) >> 2);
 	tbl->num_queues = TBJ_HFI_NUM_QUEUES;
 	tbl->active_queues = TBJ_HFI_NUM_QUEUES;
 
-	/* Command queue (H2F): type = (10 << 8) | id, rx/tx watermarks = 1, rx_request = 1. */
+	/* Command queue (H2F): legacy GMU ID 0. */
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].status = 1u;
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].iova = hfi_iova + cmd_off;
-	qhdrs[TBJ_HFI_COMMAND_QUEUE].type = (10u << 8) | TBJ_HFI_COMMAND_QUEUE;
+	qhdrs[TBJ_HFI_COMMAND_QUEUE].type = (10u << 8) | TBJ_HFI_LEGACY_CMD_ID;
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].size = TBJ_HFI_QUEUE_WORDS;
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].msg_size = 0u;
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].rx_watermark = 1u;
@@ -153,16 +157,27 @@ tbj_a619_gmu_hfi_init(struct tbj_a619_gmu_state *st,
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].rx_request = 1u;
 	qhdrs[TBJ_HFI_COMMAND_QUEUE].tx_request = 0u;
 
-	/* Response queue (F2H) */
+	/* Response queue (F2H): legacy GMU ID 4. */
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].status = 1u;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].iova = hfi_iova + rsp_off;
-	qhdrs[TBJ_HFI_RESPONSE_QUEUE].type = (10u << 8) | TBJ_HFI_RESPONSE_QUEUE;
+	qhdrs[TBJ_HFI_RESPONSE_QUEUE].type = (10u << 8) | TBJ_HFI_LEGACY_RSP_ID;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].size = TBJ_HFI_QUEUE_WORDS;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].msg_size = 0u;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].rx_watermark = 1u;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].tx_watermark = 1u;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].rx_request = 1u;
 	qhdrs[TBJ_HFI_RESPONSE_QUEUE].tx_request = 0u;
+
+	/* Debug queue: legacy GMU ID 5 (required by a6xx_hfi_send_gmu_init). */
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].status = 1u;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].iova = hfi_iova + dbg_off;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].type = (10u << 8) | TBJ_HFI_LEGACY_DBG_ID;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].size = TBJ_HFI_QUEUE_WORDS;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].msg_size = 0u;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].rx_watermark = 1u;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].tx_watermark = 1u;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].rx_request = 1u;
+	qhdrs[TBJ_HFI_DEBUG_QUEUE].tx_request = 0u;
 
 	st->hfi_virt = hfi_virt;
 	st->hfi_iova = hfi_iova;
@@ -349,14 +364,17 @@ tbj_a619_gmu_hfi_start(struct tbj_a619_gmu_state *st,
 		return -1;
 	}
 	gmu_wr(ops, TBJ_GMU_HFI_CTRL_INIT, 1u);
+	uint32_t hs = 0u;
 	for (uint32_t i = 0; i < 500u; i++) {
-		uint32_t hs = gmu_rd(ops, TBJ_GMU_HFI_CTRL_STATUS);
+		hs = gmu_rd(ops, TBJ_GMU_HFI_CTRL_STATUS);
 		if ((hs & GMU_HFI_READY_BIT) != 0u) {
+			st->last_hfi_st = hs;
 			st->fw_version = gmu_rd(ops, TBJ_GMU_CORE_FW_VERSION);
 			return 0;
 		}
 		ops->delay_us(ops->ctx, 100u);
 	}
+	st->last_hfi_st = hs;
 	return -12;
 }
 

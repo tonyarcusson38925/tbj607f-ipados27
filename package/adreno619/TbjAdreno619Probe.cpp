@@ -40,14 +40,16 @@ extern "C" {
 namespace {
 
 // Fixed IOVA layout (all < 4 GiB per ADRENO_QUIRK_4GB_VA).
-static constexpr uint64_t kIovaGmuHfi  = 0x40000000ull; // CB1 (GMU SID 5), 16 KiB
-static constexpr uint64_t kIovaGmuLog  = 0x40010000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaGmuHfi  = 0x60010000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaGmuLog  = 0x60020000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaGmuDbg  = 0x60030000ull; // CB1 (GMU SID 5), 16 KiB
 static constexpr uint64_t kIovaGpuSqe  = 0x01000000ull; // CB0 (GPU SID 0), <= 64 KiB
 static constexpr uint64_t kIovaGpuRb   = 0x01020000ull; // CB0 (GPU SID 0), 32 KiB
 static constexpr uint64_t kIovaGpuRptr = 0x01030000ull; // CB0 (GPU SID 0), 4 KiB
 static constexpr uint64_t kPaMask36Bit = 0x0000000ffffff000ull; // < 64 GiB (TCR2 PASIZE=36)
 static constexpr uint32_t kPtPoolPages = 24u;
 static constexpr uint32_t kGmuLogPages = 4u;
+static constexpr uint32_t kGmuDbgBytes = 16384u;
 static constexpr uint32_t kSelftestSentinel = 0x6190c0deu;
 
 struct Region {
@@ -66,7 +68,7 @@ struct DmaBuf {
 
 struct ProbeState {
     Region gcc, gpucc, gpu, smmu, cmdDb, pdc, pdcSeq;
-    DmaBuf ptPool, hfiBuf, gmuLogBuf, zapMeta, sqeBuf, rbBuf, rptrBuf;
+    DmaBuf ptPool, hfiBuf, gmuLogBuf, gmuDbgBuf, zapMeta, sqeBuf, rbBuf, rptrBuf;
     uint32_t ptNext = 0;
     struct tbj_a619_power_snapshot pwr;
     struct tbj_a619_smmu_info smmuInfo;
@@ -164,6 +166,7 @@ void freeProbeState(ProbeState *s, bool keepZapMeta = false) {
     if (!keepZapMeta) {
         freeDma(s->zapMeta);
     }
+    freeDma(s->gmuDbgBuf);
     freeDma(s->gmuLogBuf);
     freeDma(s->hfiBuf);
     freeDma(s->ptPool);
@@ -554,6 +557,7 @@ void gpuProbeThread(void *, wait_result_t) {
     if (!allocDma(kPtPoolPages * 4096u, s->ptPool) ||
         !allocDma(TBJ_A619_HFI_BUF_BYTES, s->hfiBuf) ||
         !allocDma(kGmuLogPages * 4096u, s->gmuLogBuf) ||
+        !allocDma(kGmuDbgBytes, s->gmuDbgBuf) ||
         !allocDma(0x4000u, s->zapMeta) ||
         !allocDma(0x10000u, s->sqeBuf) ||
         !allocDma(TBJ_A619_RB_BYTES, s->rbBuf) ||
@@ -584,6 +588,8 @@ void gpuProbeThread(void *, wait_result_t) {
         rGmuDom = mapRange4k(&smmuOps, &domGmu, kIovaGmuHfi, s->hfiBuf.phys, TBJ_A619_HFI_BUF_BYTES, false);
         if (rGmuDom == 0)
             rGmuDom = mapRange4k(&smmuOps, &domGmu, kIovaGmuLog, s->gmuLogBuf.phys, kGmuLogPages * 4096u, false);
+        if (rGmuDom == 0)
+            rGmuDom = mapRange4k(&smmuOps, &domGmu, kIovaGmuDbg, s->gmuDbgBuf.phys, kGmuDbgBytes, false);
         if (rGmuDom == 0)
             rGmuDom = tbj_a619_smmu_attach(&smmuOps, &s->smmuInfo, &domGmu);
     }
@@ -667,14 +673,23 @@ void gpuProbeThread(void *, wait_result_t) {
     uint32_t hfiErr = 0;
     if (hfiRc == 0 && (flags & 0x0200u) == 0u) {
         uint32_t seq = gmuSt.hfi_seq++;
-        uint32_t initCmd[5] = { TBJ_HFI_HDR(TBJ_HFI_H2F_MSG_INIT, 5u, seq), 0u, 0u, 0u, 1u };
+        uint32_t initCmd[5] = {
+            TBJ_HFI_HDR(TBJ_HFI_H2F_MSG_INIT, 5u, seq),
+            0u,
+            static_cast<uint32_t>(kIovaGmuDbg),
+            kGmuDbgBytes,
+            1u /* GMU_COLD_BOOT */
+        };
         int sRc = tbj_a619_gmu_hfi_send(&gmuSt, &gmuOps, initCmd, 5u);
         if (sRc == 0) sRc = tbj_a619_gmu_hfi_poll_ack(&gmuSt, &gmuOps, initCmd[0], 100000u, &hfiErr);
         hfiRc = sRc;
     }
-    snprintf(line, sizeof(line), "tbj-gpu: s3 hfi rc=%d err=%#x ver=%#x",
-        hfiRc, hfiErr, gmuSt.fw_version);
+    snprintf(line, sizeof(line), "tbj-gpu: s3 hfi rc=%d err=%#x ver=%#x hs=%#x",
+        hfiRc, hfiErr, gmuSt.fw_version, gmuSt.last_hfi_st);
     gpuLog(line);
+    if (hfiRc != 0) {
+        logSmmuFaults(&smmuOps, &s->smmuInfo, "hfi");
+    }
 
     auto runZap = [&](struct tbj_a619_zap_result &zapRes) -> int {
         struct tbj_a619_zap_ops zapOps = { smcArm64, zapCopyToPhys, zapZeroPhys, s };

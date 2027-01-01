@@ -61,8 +61,8 @@
 #define PTE_ATTR_NC             (0ull << 2)
 #define PTE_ATTR_NORMAL         (1ull << 2)
 #define PTE_ATTR_DEVICE         (2ull << 2)
-#define PTE_AP_RW_EL1           (0ull << 6)
-#define PTE_AP_RO_EL1           (2ull << 6)
+#define PTE_AP_RW_ALL           (1ull << 6)  /* AP[2:1]=01: EL1/EL0 RW (ARM_LPAE_PTE_AP_UNPRIV) */
+#define PTE_AP_RO_ALL           (3ull << 6)  /* AP[2:1]=11: EL1/EL0 RO (UNPRIV | RDONLY) */
 #define PTE_SH_ISH              (3ull << 8)
 #define PTE_AF                  (1ull << 10)
 #define PTE_PXN                 (1ull << 53)
@@ -210,7 +210,7 @@ tbj_a619_smmu_map_4k(const struct tbj_a619_smmu_ops *ops,
 	}
 
 	uint64_t attr = device_mem ? PTE_ATTR_DEVICE : (PTE_ATTR_NORMAL | PTE_SH_ISH);
-	uint64_t ap   = read_only ? PTE_AP_RO_EL1 : PTE_AP_RW_EL1;
+	uint64_t ap = read_only ? PTE_AP_RO_ALL : PTE_AP_RW_ALL;
 	l3[l3_idx] = (phys & PTE_ADDR_MASK) | attr | ap | PTE_AF | PTE_PXN | PTE_UXN | PTE_PAGE | PTE_VALID;
 	if (ops->dcache_clean != NULL) {
 		ops->dcache_clean(ops->ctx, &l3[l3_idx], sizeof(uint64_t));
