@@ -13,8 +13,8 @@
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
-#include <stdio.h>
 #include <string.h>
 
 extern "C" void bootlog_stage(const char *stage) __attribute__((weak_import));
