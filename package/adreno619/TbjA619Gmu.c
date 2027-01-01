@@ -282,28 +282,11 @@ tbj_a619_gmu_start(struct tbj_a619_gmu_state *st,
 	/* Enable TCM retention (a6xx_gmu.c:951). */
 	gmu_wr(ops, TBJ_GMU_GENERAL_7, 1u);
 
-	/* Release AHB fence & wake RSCC sequencer. */
+	/* Release AHB fence.
+	 * Per Linux a6xx_gmu.c:612, a6xx_rpmh_start() returns 0 immediately on
+	 * cold boot (GMU_STATUS_PDC_SLEEP is only set by a6xx_rpmh_stop()). */
 	gmu_wr(ops, TBJ_GMU_AO_AHB_FENCE_CTRL, 0u);
-	gmu_wr(ops, TBJ_GMU_RSCC_CONTROL_REQ, GMU_RSCC_WAKE_REQ);
-	bool rscc_ok = false;
-	for (uint32_t i = 0; i < 200u; i++) {
-		if ((gmu_rd(ops, TBJ_GMU_RSCC_CONTROL_ACK) & GMU_RSCC_WAKE_ACK) != 0u) {
-			rscc_ok = true;
-			break;
-		}
-		ops->delay_us(ops->ctx, 10u);
-	}
-	if (!rscc_ok) {
-		st->last_init_res = gmu_rd(ops, TBJ_GMU_RSCC_CONTROL_ACK);
-		return -10;
-	}
-	for (uint32_t i = 0; i < 200u; i++) {
-		if (rscc_rd(ops, TBJ_RSCC_SEQ_BUSY_DRV0) == 0u) {
-			break;
-		}
-		ops->delay_us(ops->ctx, 10u);
-	}
-	gmu_wr(ops, TBJ_GMU_RSCC_CONTROL_REQ, 0u);
+	(void)rscc_rd(ops, TBJ_RSCC_SEQ_BUSY_DRV0);
 
 	/* Configure CM3 boot + HFI table address + A6xx AHB fence range + chip ID + log buf. */
 	gmu_wr(ops, TBJ_GMU_CM3_FW_INIT_RESULT, 0u);

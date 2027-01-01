@@ -625,6 +625,10 @@ void gpuProbeThread(void *, wait_result_t) {
         gpuLog(line);
     } else {
         tbj_a619_gmu_rpmh_init(&gmuOps);
+        snprintf(line, sizeof(line), "tbj-gpu: s3 rpmh_init done pdc_en=%#x rscc_seq0=%#x",
+            mmioRd32(s, TBJ_GMU_PDC_BASE + (TBJ_PDC_GPU_ENABLE_PDC << 2)),
+            mmioRd32(s, TBJ_GMU_RSCC_BASE + (TBJ_RSCC_SEQ_MEM_0_DRV0 << 2)));
+        gpuLog(line);
     }
     rc = tbj_a619_gmu_hfi_init(&gmuSt, &gmuOps, s->hfiBuf.va, s->hfiBuf.size,
         static_cast<uint32_t>(kIovaGmuHfi));
