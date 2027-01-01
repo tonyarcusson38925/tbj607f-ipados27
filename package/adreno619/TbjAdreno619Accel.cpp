@@ -668,34 +668,42 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
     uint32_t subN = __atomic_add_fetch(&gSubmitCount, 1u, __ATOMIC_RELAXED);
     if (subN == 2u) {
         IOLockLock(fLock);
-        for (uint32_t i = 0; i < bufferCount && i < 4u; i++) {
-            uint64_t handle = 0, iova = 0, bytes = 0;
-            __builtin_memcpy(&handle, bufs + 24u * i + 0u, 8u);
-            __builtin_memcpy(&iova, bufs + 24u * i + 8u, 8u);
-            __builtin_memcpy(&bytes, bufs + 24u * i + 16u, 8u);
-            Bo *bo = boForLocked(handle);
-            uint32_t w[8] = {};
-            if (bo && bo->kva) {
-                uint64_t off = iova - bo->iova;
-                uint32_t cnt = static_cast<uint32_t>(bytes >> 2);
-                if (cnt > 8u) cnt = 8u;
-                __builtin_memcpy(w, bo->kva + off, cnt * 4u);
-            }
-            char iline[192];
-            snprintf(iline, sizeof(iline),
-                "tbj-gpu: s4c sub2 ib[%u] iova=%#llx dw=%#x w=%08x %08x %08x %08x %08x %08x",
-                i, static_cast<unsigned long long>(iova), static_cast<uint32_t>(bytes >> 2),
-                w[0], w[1], w[2], w[3], w[4], w[5]);
-            accelLog(iline);
-            uint32_t totDw = static_cast<uint32_t>(bytes >> 2);
-            if (bo && bo->kva && totDw > 0xf04u) {
-                uint32_t at = totDw - 0xf04u;
-                uint32_t m[8] = {};
-                __builtin_memcpy(m, bo->kva + (iova - bo->iova) + at * 4ull, 32u);
-                snprintf(iline, sizeof(iline),
-                    "tbj-gpu: s4c sub2 ib[%u]@%#x m=%08x %08x %08x %08x %08x %08x %08x %08x",
-                    i, at, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
-                accelLog(iline);
+        uint64_t handle = 0, iova = 0, bytes = 0;
+        __builtin_memcpy(&handle, bufs + 0u, 8u);
+        __builtin_memcpy(&iova, bufs + 8u, 8u);
+        __builtin_memcpy(&bytes, bufs + 16u, 8u);
+        Bo *bo = boForLocked(handle);
+        if (bo && bo->kva) {
+            const uint32_t *dw = reinterpret_cast<const uint32_t *>(bo->kva + (iova - bo->iova));
+            uint32_t tot = static_cast<uint32_t>(bytes >> 2);
+            uint32_t lim = tot < 0x120u ? tot : 0x120u;
+            uint32_t idx = 0u;
+            while (idx < lim) {
+                uint32_t hdr = dw[idx];
+                uint32_t type = hdr >> 28;
+                if (type == 4u) {
+                    uint32_t cnt = hdr & 0x7fu;
+                    idx += 1u + cnt;
+                } else if (type == 7u) {
+                    uint32_t op = (hdr >> 16) & 0x7fu;
+                    uint32_t cnt = hdr & 0x3fffu;
+                    uint32_t p0 = (idx + 1u < tot) ? dw[idx + 1u] : 0u;
+                    uint32_t p1 = (idx + 2u < tot) ? dw[idx + 2u] : 0u;
+                    char pline[128];
+                    snprintf(pline, sizeof(pline),
+                        "tbj-gpu: s4c pkt7 @%#x hdr=%08x op=%#x cnt=%u p=%08x %08x",
+                        idx, hdr, op, cnt, p0, p1);
+                    accelLog(pline);
+                    idx += 1u + cnt;
+                } else {
+                    char pline[128];
+                    snprintf(pline, sizeof(pline),
+                        "tbj-gpu: s4c BAD @%#x hdr=%08x next=%08x %08x",
+                        idx, hdr, (idx + 1u < tot) ? dw[idx + 1u] : 0u,
+                        (idx + 2u < tot) ? dw[idx + 2u] : 0u);
+                    accelLog(pline);
+                    break;
+                }
             }
         }
         IOLockUnlock(fLock);

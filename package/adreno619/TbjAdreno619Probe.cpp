@@ -1061,6 +1061,14 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
                     mmioRd32(s2, TBJ_GPU_BASE + (0x092du << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)));
                 gpuLog(line);
+                uint32_t sqe[4] = {};
+                for (uint32_t si = 0; si < 4u; si++) {
+                    mmioWr32(s2, TBJ_GPU_BASE + (0x0830u << 2), si);
+                    sqe[si] = mmioRd32(s2, TBJ_GPU_BASE + (0x0831u << 2));
+                }
+                snprintf(line, sizeof(line), "tbj-gpu: fault sqe=%#x/%#x/%#x/%#x",
+                    sqe[0], sqe[1], sqe[2], sqe[3]);
+                gpuLog(line);
                 logSmmuFaults(&s2->smmuOps, &s2->smmuInfo, "wait_timeout");
             }
             IOLockUnlock(gCoreLock);
