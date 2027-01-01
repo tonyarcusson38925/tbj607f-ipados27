@@ -8,8 +8,31 @@
 #define GDSC_HW_CONTROL         (1u << 1)
 #define GDSC_PWR_ON             (1u << 31)
 
-/* Branch hwcg bit (Linux gcc-sm6350.c: hwcg_bit = 1 on GPU GCC branches) */
+/* RCG2 offsets & constants (Linux 7.3.9 clk-rcg2.c / gpucc-sm6350.c) */
+#define RCG_CMD_UPDATE          (1u << 0)
+#define RCG_CFG_OFFSET          0x04u
+/* F(200000000, P_GPLL0_OUT_MAIN_DIV=6, h=1.5 -> 2*h-1=2, 0, 0) */
+#define GMU_RCG_CFG_200MHZ      ((6u << 8) | 2u)
+
+static int
+configure_gmu_rcg_200mhz(const struct tbj_a619_power_ops *ops)
+{
+	uint64_t cmd = TBJ_GPUCC_BASE + TBJ_GPUCC_GMU_CMD_RCGR;
+	ops->wr32(ops->ctx, cmd + RCG_CFG_OFFSET, GMU_RCG_CFG_200MHZ);
+	ops->wr32(ops->ctx, cmd, ops->rd32(ops->ctx, cmd) | RCG_CMD_UPDATE);
+	for (uint32_t i = 0; i < 200u; i++) {
+		if ((ops->rd32(ops->ctx, cmd) & RCG_CMD_UPDATE) == 0u) {
+			return 0;
+		}
+		ops->delay_us(ops->ctx, 5u);
+	}
+	return -1;
+}
+
+/* Branch hwcg bit & NOC FSM status (Linux clk-branch.h:63-65, gcc-sm6350.c) */
 #define CBCR_HWCG_ENABLE        (1u << 1)
+#define CBCR_NOC_FSM_MASK       (7u << 28)
+#define CBCR_NOC_FSM_ON         (2u << 28)
 
 /* Fabia Alpha PLL offsets (Linux 7.3.9 drivers/clk/qcom/clk-alpha-pll.c) */
 #define FABIA_L_VAL             0x04u
@@ -177,7 +200,8 @@ wait_cbcr(const struct tbj_a619_power_ops *ops, uint64_t phys, bool allow_hwcg, 
 	}
 	for (uint32_t i = 0; i < 200u; i++) {
 		v = ops->rd32(ops->ctx, phys);
-		if ((v & TBJ_GPUCC_CBCR_CLK_OFF) == 0u) {
+		if ((v & TBJ_GPUCC_CBCR_CLK_OFF) == 0u ||
+		    (v & CBCR_NOC_FSM_MASK) == CBCR_NOC_FSM_ON) {
 			return 0;
 		}
 		if (allow_hwcg && (v & CBCR_HWCG_ENABLE) != 0u) {
@@ -228,7 +252,9 @@ tbj_a619_power_enable_cx(const struct tbj_a619_power_ops *ops)
 	    vote | TBJ_GCC_GPU_GPLL0_ENABLE_BIT | TBJ_GCC_GPU_GPLL0_DIV_ENABLE_BIT);
 	ops->delay_us(ops->ctx, 10u);
 
-	/* 2. Enable GCC GPU branches (all four carry hwcg_bit = 1 on SM6350/SM7225). */
+	/* 2. Enable pre-CX GCC GPU branches (all carry hwcg_bit = 1 on SM6350/SM7225).
+	 * Note: gcc_gpu_snoc_dvm_gfx_clk (0x45014) feeds adreno_smmu iface inside gpu_cx_gdsc,
+	 * so enable it in step 3b AFTER gpu_cx_gdsc powers on. */
 	if (wait_cbcr(ops, TBJ_GCC_BASE + TBJ_GCC_GPU_CFG_AHB_CBCR, true, false) != 0) {
 		return -10;
 	}
@@ -237,9 +263,6 @@ tbj_a619_power_enable_cx(const struct tbj_a619_power_ops *ops)
 	}
 	if (wait_cbcr(ops, TBJ_GCC_BASE + TBJ_GCC_DDRSS_GPU_AXI_CBCR, true, true) != 0) {
 		return -12;
-	}
-	if (wait_cbcr(ops, TBJ_GCC_BASE + TBJ_GCC_GPU_SNOC_DVM_GFX_CBCR, true, false) != 0) {
-		return -13;
 	}
 
 	/* 3. Bring up votable GPU CX GDSC (skip GX; GMU controls GX).
@@ -261,12 +284,22 @@ tbj_a619_power_enable_cx(const struct tbj_a619_power_ops *ops)
 		}
 	}
 
+	/* 3b. Enable gcc_gpu_snoc_dvm_gfx_clk (0x45014, hwcg_bit=1, BRANCH_HALT) post-CX. */
+	if (wait_cbcr(ops, TBJ_GCC_BASE + TBJ_GCC_GPU_SNOC_DVM_GFX_CBCR, true, false) != 0) {
+		return -13;
+	}
+
 	/* 4. Configure Fabia PLL0 (506 MHz) and PLL1 (514 MHz) matching gpucc-sm6350.c. */
 	if (configure_fabia_pll(ops, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF, 0x1au, 0x5aaau) != 0) {
 		return -30;
 	}
 	if (configure_fabia_pll(ops, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF, 0x1au, 0xc555u) != 0) {
 		return -31;
+	}
+
+	/* 4b. Switch gpu_cc_gmu_clk_src (0x1120) to 200 MHz (GPLL0_MAIN_DIV / 1.5). */
+	if (configure_gmu_rcg_200mhz(ops) != 0) {
+		return -32;
 	}
 
 	/* 5. Recommended sleep/wake values on gpu_cc_cx_gmu_clk (0x1098). */

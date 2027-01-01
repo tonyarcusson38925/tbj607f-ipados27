@@ -209,7 +209,21 @@ void gpuProbeThread(void *, wait_result_t) {
     int rc = tbj_a619_power_enable_cx(&pwrOps);
     snprintf(line, sizeof(line), "tbj-gpu: s2 power_enable_cx rc=%d", rc);
     gpuLog(line);
-    if (rc != 0) { s->lastErr = rc; freeProbeState(s); return; }
+    if (rc != 0) {
+        snprintf(line, sizeof(line),
+            "tbj-gpu: s2 dump snoc=%#x memnoc=%#x axi=%#x cx=%#x hw=%#x rcg=%#x gmu=%#x",
+            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_GPU_SNOC_DVM_GFX_CBCR),
+            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_GPU_MEMNOC_GFX_CBCR),
+            mmioRd32(s, TBJ_GCC_BASE + TBJ_GCC_DDRSS_GPU_AXI_CBCR),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GDSCR),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GDS_HW_CTRL),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_GMU_CMD_RCGR),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GMU_CBCR));
+        gpuLog(line);
+        s->lastErr = rc;
+        freeProbeState(s);
+        return;
+    }
 
     tbj_a619_smmu_probe(&smmuOps, &s->smmuInfo);
     uint64_t gr1 = TBJ_ADRENO_SMMU_BASE + s->smmuInfo.page_size;
