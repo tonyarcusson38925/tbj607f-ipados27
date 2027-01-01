@@ -653,7 +653,9 @@ IOReturn AGXDeviceUserClient::doSetMetadata(const void *in, uint32_t inSize) {
         uint32_t n = req.bytes;
         if (n) memcpy(msg, req.text, n);
         msg[n] = '\0';
-        IOLog("tbj-gpu: s4a SetMetadata(0): %s\n", msg);
+        char line[NativeAdrenoAbiMetadataBytes + 32];
+        snprintf(line, sizeof(line), "tbj-gpu: s4b %s", msg);
+        accelLog(line);
         return kIOReturnSuccess;
     }
     IOLockLock(fLock);
@@ -773,7 +775,9 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
     if (!tbj_gpu_core_ready()) return kIOReturnNotReady;
     uint32_t n = __atomic_add_fetch(&gOpenCount, 1u, __ATOMIC_RELAXED);
     if (n <= 8u) {
-        IOLog("tbj-gpu: s4a %s newUserClient #%u type=%#x\n", tag, n, type);
+        char line[96];
+        snprintf(line, sizeof(line), "tbj-gpu: s4a %s open #%u type=%#x", tag, n, type);
+        accelLog(line);
     }
     AGXDeviceUserClient *uc = OSTypeAlloc(AGXDeviceUserClient);
     if (!uc) return kIOReturnNoMemory;
@@ -859,7 +863,7 @@ extern "C" void tbj_adreno619_publish_services(void) {
 
     bool addon = false;
     unsigned addonVal = 0;
-    if (PE_parse_boot_argn("gpu-addon", &addonVal, sizeof(addonVal)) && addonVal == 1u) {
+    if (PE_parse_boot_argn("gpu-plugin", &addonVal, sizeof(addonVal)) && addonVal == 1u) {
         addon = true;
     }
 
