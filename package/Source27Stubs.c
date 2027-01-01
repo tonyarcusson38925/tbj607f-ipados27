@@ -57,7 +57,7 @@ STUB void t970_shutdown_failsafe(int howto) {}
 STUB int t970_rpmh_write(const char *name, uint32_t word, uint32_t value);
 STUB int t970_rpmh_write(const char *name, uint32_t word, uint32_t value) { return -100; }   /* "no writer" on this board */
 STUB int boot_progress_persist(const char *text, uint32_t color);
-STUB int boot_progress_persist(const char *text, uint32_t color) { return 0; }
+STUB int boot_progress_persist(const char *text, uint32_t color) { (void)color; if (text) bootlog_stage(text); return 0; }
 /* Counters BootLog.c prints and build-sheng-source-storage.py's defaults do not cover (declared on shared lines). */
 STUB volatile uint64_t native_gop_gpu_offers, native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned;
 STUB volatile uint64_t native_gop_virtual;

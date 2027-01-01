@@ -59,3 +59,6 @@ t970-shutdown-readonly-system.patch
 tbj607f-16bit-asid.patch
 t970-qcom-usb-debug-console.patch
 t970-qcom-usb-debug-worker.patch
+
+# Run #35: APFS cold-page copyin/copyout bounce buffer (prevents vm_fault_internal KERN_FAILURE under mp_disable_preemption):
+tbj607f-apfs-cold-page-copy.patch

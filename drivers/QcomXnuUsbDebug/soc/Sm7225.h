@@ -77,6 +77,20 @@
 #define QUD_QSCRATCH_HS_PHY_CTRL_OFFSET 0xf8810u
 #define QUD_QSCRATCH_VBUS_MASK ((1u << 20) | (1u << 28))
 
+/* SM7225 mock_utmi clock branch / RCG (gcc-sm6350.c:771,2167; no separate post-div reg). */
+#define QUD_MOCK_UTMI_CBCR_OFFSET 0x1a018u
+#define QUD_MOCK_UTMI_RCG_OFFSET  0x1a034u
+#define QUD_MOCK_UTMI_CFG_OFFSET  0x1a038u
+
+/* SM7225 QUSB2 v2 HS PHY (all19.pp.dts:1941, phy-qcom-qusb2.c; zero qfprom0 reads). */
+#define QUD_HAS_QUSB2_V2        1
+#define QUD_QUSB2PHY_BASE       0x088e3000ULL
+#define QUD_QUSB2PHY_BYTES      0x1000u
+#define QUD_QUSB2PHY_BCR_OFFSET 0x1d000u
+
+/* all19.pp.dts:5127 sets dr_mode = "otg"; force DWC3 GCTL.PRTCAPDIR = 2 (device) for debug console. */
+#define QUD_FORCE_DEVICE_ROLE 1
+
 /* PSCI SYSTEM_RESET through SMC is qualified on TB-J607F. */
 #define QUD_PSCI_SMC_RESET 1
 

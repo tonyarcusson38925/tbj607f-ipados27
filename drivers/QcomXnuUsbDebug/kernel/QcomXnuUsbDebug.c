@@ -317,6 +317,7 @@ static void usb_diag_update(void)
         qcom_usb_diag_failed = (uint32_t)snap.failed;
     } else qcom_usb_diag_failed = 0;
 }
+extern volatile uint32_t t970_qud_inherited[24];
 static void fail(unsigned int error, int core_result)
 {
     native.status.error = error;
@@ -383,6 +384,29 @@ static void fail(unsigned int error, int core_result)
         *p = 0;
         /* 0xffff6600: the amber refusal colour the panel already uses for failures. */
         boot_progress_persist(line, 0xffff6600u);
+        if (error == QCOM_USB_DEBUG_INHERITED_STATE_REFUSED ||
+            error == QCOM_USB_DEBUG_CORE_NOT_DEVICE ||
+            error == QCOM_USB_DEBUG_UNSTABLE_POWER_STATE) {
+            char qline[384];
+            char *q = append_text(qline, "QCOM USB INH r=");
+            q = append_hex(q, t970_qud_inherited[0]);
+            q = append_text(q, " c=");
+            q = append_hex(q, t970_qud_inherited[1]);
+            q = append_text(q, "/");
+            q = append_hex(q, t970_qud_inherited[2]);
+            q = append_text(q, "/");
+            q = append_hex(q, t970_qud_inherited[3]);
+            q = append_text(q, " bcr=");
+            q = append_hex(q, t970_qud_inherited[6]);
+            q = append_text(q, " gdsc=");
+            q = append_hex(q, t970_qud_inherited[7]);
+            q = append_text(q, " gctl=");
+            q = append_hex(q, t970_qud_inherited[9]);
+            q = append_text(q, " dsts=");
+            q = append_hex(q, t970_qud_inherited[11]);
+            *q = 0;
+            boot_progress_persist(qline, 0xffff6600u);
+        }
     }
 }
 static int in_range(uint64_t address, uint64_t base, uint64_t bytes)
@@ -763,7 +787,10 @@ static vm_offset_t t970_phy_va;   /* mapped by qcom_usb_debug_t970_retry with in
  * [11] samples. combo25 trained at high speed with the PHY up: RxDetect only = no far-end SS receiver (USB 2 cable or wrong lane),
  * Polling then SS.Disabled = the receiver was there but training failed. */
 volatile int32_t t970_qud_ss[12];
-static uint32_t t970_ss_bits, t970_ss_on;
+#ifndef QUD_HAS_QUSB2_V2
+static uint32_t t970_ss_bits;
+#endif
+static uint32_t t970_ss_on;
 static void t970_ss_sample(void)
 {
     if (!t970_ss_on || !native.usb_va) return;
@@ -776,6 +803,7 @@ static void t970_ss_sample(void)
 }
 extern volatile int32_t t970_muic[8] __attribute__((weak_import));
 extern int t970_rpmh_write(const char *name, uint32_t word, uint32_t value) __attribute__((weak_import));
+#ifndef QUD_HAS_QUSB2_V2
 static vm_offset_t t970_qmp_va;
 #include "../soc/Sm8250QmpUsb3.h"
 static int t970_ssphy_init(uint64_t frequency)
@@ -831,12 +859,68 @@ static int t970_ssphy_init(uint64_t frequency)
     t970_qud_ss[0] = 4 | 0x100;
     return 0;
 }
+#endif
 
 static int t970_hsphy_init(uint64_t frequency)
 {
     volatile uint32_t *gcc = (volatile uint32_t *)(uintptr_t)native.gcc_va;
     vm_offset_t va = t970_phy_va;
     volatile uint32_t *phy = (volatile uint32_t *)(uintptr_t)va;
+#ifdef QUD_HAS_QUSB2_V2
+    /* SM7225/SM6350 QUSB2 v2 HS PHY (linux-7.3.9 drivers/phy/qualcomm/phy-qcom-qusb2.c,
+     * qusb2_v2_regs_layout[] + qusb2_v2_init_tbl[]; zero qfprom0/efuse reads). */
+    static const struct { uint16_t off; uint8_t val; } kQusb2V2Init[] = {
+        { 0x004u, 0x03u }, /* QUSB2PHY_PLL_ANALOG_CONTROLS_TWO */
+        { 0x18cu, 0x7cu }, /* QUSB2PHY_PLL_CLOCK_INVERTERS */
+        { 0x02cu, 0x80u }, /* QUSB2PHY_PLL_CMODE */
+        { 0x184u, 0x0au }, /* QUSB2PHY_PLL_LOCK_DELAY */
+        { 0x0b4u, 0x19u }, /* QUSB2PHY_PLL_DIGITAL_TIMERS_TWO */
+        { 0x194u, 0x40u }, /* QUSB2PHY_PLL_BIAS_CONTROL_1 */
+        { 0x198u, 0x20u }, /* QUSB2PHY_PLL_BIAS_CONTROL_2 */
+        { 0x214u, 0x21u }, /* QUSB2PHY_PWR_CTRL2 */
+        { 0x220u, 0x00u }, /* QUSB2PHY_IMP_CTRL1 */
+        { 0x224u, 0x58u }, /* QUSB2PHY_IMP_CTRL2 */
+        { 0x240u, 0x30u }, /* QUSB2PHY_PORT_TUNE1 */
+        { 0x244u, 0x29u }, /* QUSB2PHY_PORT_TUNE2 */
+        { 0x248u, 0xcau }, /* QUSB2PHY_PORT_TUNE3 */
+        { 0x24cu, 0x04u }, /* QUSB2PHY_PORT_TUNE4 */
+        { 0x250u, 0x03u }, /* QUSB2PHY_PORT_TUNE5 */
+        { 0x23cu, 0x00u }, /* QUSB2PHY_CHG_CTRL2 */
+    };
+    const uint32_t disable_ctrl = (1u << 5) | (1u << 1) | (1u << 0); /* CLAMP_N_EN | FREEZIO_N/VREF | POWER_DOWN */
+    if (!va || !gcc) { t970_qud_phy[0] = -1; return -1; }
+    t970_qud_phy[0] = 1;
+    gcc[QUD_QUSB2PHY_BCR_OFFSET / 4] |= 1u;  __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+    gcc[QUD_QUSB2PHY_BCR_OFFSET / 4] &= ~1u; __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+    t970_qud_phy[0] = 2;
+    phy[0x210u / 4] |= disable_ctrl; __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned int i = 0; i < sizeof(kQusb2V2Init) / sizeof(kQusb2V2Init[0]); ++i) {
+        phy[kQusb2V2Init[i].off / 4] = kQusb2V2Init[i].val;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    t970_qud_phy[0] = 3;
+    phy[0x210u / 4] &= ~1u; /* clear POWER_DOWN */
+    __asm__ volatile("dsb sy" ::: "memory");
+    t970_wait_us(frequency, 250);
+    t970_qud_phy[1] = (int32_t)phy[0x1a0u / 4]; /* QUSB2PHY_PLL_STATUS */
+    t970_qud_phy[2] = (int32_t)phy[0x210u / 4]; /* QUSB2PHY_PORT_POWERDOWN */
+    if (!(phy[0x1a0u / 4] & 1u)) { /* CORE_READY_STATUS */
+        t970_qud_phy[0] = -2;
+        return -1;
+    }
+    {
+        volatile uint32_t *cfg = (volatile uint32_t *)(uintptr_t)(native.usb_va + 0xf8800u + 0x08u);
+        volatile uint32_t *hs  = (volatile uint32_t *)(uintptr_t)(native.usb_va + QUD_QSCRATCH_HS_PHY_CTRL_OFFSET);
+        *cfg |= 1u << 8; __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+        *cfg |= (1u << 0) | (1u << 3); __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+        *cfg &= ~(1u << 8); __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+        *hs |= QUD_QSCRATCH_VBUS_MASK; __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+        t970_qud_phy[12] = (int32_t)*cfg;
+        t970_qud_phy[13] = (int32_t)*hs;
+    }
+    t970_qud_phy[0] = 5 | 0x100;
+    return 0;
+#else
 #define T970_RMW(off, clear, set) do { phy[(off) / 4] = (phy[(off) / 4] & ~(uint32_t)(clear)) | (uint32_t)(set); \
         __asm__ volatile("dsb sy" ::: "memory"); } while (0)
     if (!va || !gcc) { t970_qud_phy[0] = -1; return -1; }
@@ -895,6 +979,7 @@ static int t970_hsphy_init(uint64_t frequency)
     }
     t970_qud_phy[0] = 5 | 0x100;
     return 0;
+#endif
 }
 
 int qcom_usb_debug_init(void)
@@ -1023,13 +1108,21 @@ int qcom_usb_debug_init(void)
              * source is set first, as gcc-kona.c chains them. 2026-11-05 periph2: only that branch was gated (cbcr 80000000). */
             volatile uint32_t *gcc = (volatile uint32_t *)(uintptr_t)native.gcc_va;
             uint32_t mask = 0;
+#ifndef QUD_MOCK_UTMI_CBCR_OFFSET
+#define QUD_MOCK_UTMI_CBCR_OFFSET 0xf01cu
+#define QUD_MOCK_UTMI_RCG_OFFSET  0xf038u
+#define QUD_MOCK_UTMI_CFG_OFFSET  0xf03cu
+#define QUD_MOCK_UTMI_DIV_OFFSET  0xf050u
+#endif
             for (unsigned int i = 0; i < 5; ++i) {
                 if (!(inherited.gcc_cbcr[i] & 0x80000000U)) continue;
-                if (cbcr[i] == 0xf01cu) {
-                    gcc[0xf03cu / 4] = 0;
-                    gcc[0xf038u / 4] |= 1u;
-                    for (unsigned int k = 0; k < 1000 && (gcc[0xf038u / 4] & 1u); ++k) __asm__ volatile("yield" ::: "memory");
-                    gcc[0xf050u / 4] = 0;
+                if (cbcr[i] == QUD_MOCK_UTMI_CBCR_OFFSET) {
+                    gcc[QUD_MOCK_UTMI_CFG_OFFSET / 4] = 0;
+                    gcc[QUD_MOCK_UTMI_RCG_OFFSET / 4] |= 1u;
+                    for (unsigned int k = 0; k < 1000 && (gcc[QUD_MOCK_UTMI_RCG_OFFSET / 4] & 1u); ++k) __asm__ volatile("yield" ::: "memory");
+#ifdef QUD_MOCK_UTMI_DIV_OFFSET
+                    gcc[QUD_MOCK_UTMI_DIV_OFFSET / 4] = 0;
+#endif
                     mask |= 1u << 8;
                 }
                 gcc[cbcr[i] / 4] |= 1u;
@@ -1043,7 +1136,35 @@ int qcom_usb_debug_init(void)
         }
     }
     native.status.qcom_result = (uint32_t)result;
+#ifdef QUD_HAS_QUSB2_V2
+    if (result == QusbQualified) {
+        int resume_phy = 0;
+        if (t970_qud_phy_wanted ||
+            (PE_parse_boot_argn("t970-qud-resume", &resume_phy, sizeof(resume_phy)) && resume_phy == 1)) {
+            if (!t970_phy_va) t970_phy_va = ml_io_map((vm_offset_t)QUD_QUSB2PHY_BASE, QUD_QUSB2PHY_BYTES);
+            if (t970_phy_va) {
+                volatile uint32_t *phy = (volatile uint32_t *)(uintptr_t)t970_phy_va;
+                if (t970_qud_phy_wanted || !((phy[0x1a0u / 4] & 1u) && !(phy[0x210u / 4] & 1u))) {
+                    (void)t970_hsphy_init(frequency);
+                } else {
+                    volatile uint32_t *cfg = (volatile uint32_t *)(uintptr_t)(native.usb_va + 0xf8800u + 0x08u);
+                    volatile uint32_t *hs  = (volatile uint32_t *)(uintptr_t)(native.usb_va + QUD_QSCRATCH_HS_PHY_CTRL_OFFSET);
+                    *cfg |= 1u << 8; __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+                    *cfg |= (1u << 0) | (1u << 3); __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+                    *cfg &= ~(1u << 8); __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+                    *hs |= QUD_QSCRATCH_VBUS_MASK; __asm__ volatile("dsb sy" ::: "memory"); t970_wait_us(frequency, 100);
+                    t970_qud_phy[1] = (int32_t)phy[0x1a0u / 4];
+                    t970_qud_phy[2] = (int32_t)phy[0x210u / 4];
+                    t970_qud_phy[12] = (int32_t)*cfg;
+                    t970_qud_phy[13] = (int32_t)*hs;
+                    t970_qud_phy[0] = 6 | 0x100;
+                }
+            }
+        }
+    }
+#else
     if (result == QusbQualified && t970_qud_phy_wanted) (void)t970_hsphy_init(frequency);
+#endif
     if (result != QusbQualified) {
         /* In particular do not wake a clock-gated old DMA engine: the native
          * kernel cannot prove ABL's original DMA buffers are still retained. */
@@ -1056,7 +1177,16 @@ int qcom_usb_debug_init(void)
         fail(QCOM_USB_DEBUG_UNSTABLE_POWER_STATE, 0); goto out;
     }
     if (((inherited.gctl >> 12) & 3u) != 2u) {
-        fail(QCOM_USB_DEBUG_CORE_NOT_DEVICE, 0); goto out;
+#ifdef QUD_FORCE_DEVICE_ROLE
+        volatile uint32_t *gctl = (volatile uint32_t *)(uintptr_t)(native.usb_va + 0xc110u);
+        *gctl = (*gctl & ~(3u << 12)) | (2u << 12);
+        __asm__ volatile("dsb sy" ::: "memory");
+        t970_wait_us(frequency, 100);
+        inherited.gctl = *gctl;
+#endif
+        if (((inherited.gctl >> 12) & 3u) != 2u) {
+            fail(QCOM_USB_DEBUG_CORE_NOT_DEVICE, 0); goto out;
+        }
     }
     {
         QUSB_U32 hwparams0;
@@ -1819,10 +1949,15 @@ int qcom_usb_debug_t970_retry(void)
     native.status.core_result = 0;
     /* Every window init needs is mapped here, with interrupts on: init maps them with interrupts masked, which hangs on a running
      * system (periph4 and periph6: the retry never returned once nothing had been mapped before it). */
+#ifdef QUD_HAS_QUSB2_V2
+    if (!t970_phy_va) t970_phy_va = ml_io_map((vm_offset_t)QUD_QUSB2PHY_BASE, QUD_QUSB2PHY_BYTES);
+#else
     if (!t970_phy_va) t970_phy_va = ml_io_map((vm_offset_t)0x088e3000ULL, 0x1000);
+#endif
     if (!native.gcc_va) native.gcc_va = ml_io_map((vm_offset_t)QUSB_GCC_BASE, GCC_BYTES);
     if (!native.usb_va) native.usb_va = ml_io_map((vm_offset_t)QUSB_DWC3_BASE, USB_BYTES);
     if (!native.smmu_va) native.smmu_va = ml_io_map((vm_offset_t)QUSB_SMMU_BASE, QUSB_SMMU_BYTES);
+#ifndef QUD_HAS_QUSB2_V2
     {
         int ss = 0;
         if (PE_parse_boot_argn("t970-ss", &ss, sizeof(ss)) && (ss & 1)) {
@@ -1847,6 +1982,7 @@ int qcom_usb_debug_t970_retry(void)
             }
         }
     }
+#endif
     t970_qud_phy_wanted = 1;
     ok = qcom_usb_debug_init();
     t970_qud_phy[10] = (int32_t)(native.status.phase << 8 | native.status.error);

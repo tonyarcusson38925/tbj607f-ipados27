@@ -239,6 +239,7 @@ extern "C" void native_legacy_display_probe(void) {
 }
 extern "C" void native_adreno_publish_metal(void) __attribute__((weak_import));
 extern "C" void native_gpu_probe(void) __attribute__((weak_import));
+extern "C" void tbj_adreno619_probe(void) __attribute__((weak_import));
 extern "C" void native_backlight_probe(void) __attribute__((weak_import));
 #define TBJ_STUB __attribute__((weak, visibility("hidden")))
 extern "C" TBJ_STUB void t970_touch_hid27_start(void) {}
@@ -305,6 +306,7 @@ extern "C" void native_legacy_display_late_probe(void) {
     t970_touch_hid27_start();   // package/touch27 (tbj607f-touch=1..5)
     tbj_battery_start();        // package/TbjBattery.cpp (real bq27541 + SPMI observer; t970-battery=1 or tbj607f-battery=1)
     if (native_backlight_probe) native_backlight_probe(); // package/BacklightProbe.cpp (SGM37603 @ i2c7; tbj607f-bl=0..4096)
+    if (tbj_adreno619_probe) tbj_adreno619_probe();       // package/adreno619/TbjAdreno619Probe.cpp (default-off; tbj-gpu=1|2|3)
     unsigned restart=0;
     if(PE_parse_boot_argn("t970-restart-test",&restart,sizeof(restart)) && restart){
         thread_t t=nullptr;

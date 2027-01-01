@@ -518,6 +518,19 @@ for c_name in ('GeniSpi','HimaxProtocol'):
     compile_c(c_src,c_obj,('-std=c11','-I',str(DEVICE/'package')))
     service_sources.append(c_src)
     service_objects.append(c_obj)
+# Adreno 619 (SM7225 / lagoon) default-off staged bring-up probe (tbj-gpu=1|2|3; zero firmware blobs).
+a619_dir=DEVICE/'package/adreno619'
+a619_probe=a619_dir/'TbjAdreno619Probe.cpp'
+a619_probe_obj=OUT/'TbjAdreno619Probe.o'
+compile_cpp(a619_probe,a619_probe_obj,('-I',str(a619_dir),'-Wno-deprecated-volatile','-DT970_IPADOS27=1'))
+service_sources.append(a619_probe)
+service_objects.append(a619_probe_obj)
+for c_name in ('TbjA619Power','TbjA619Smmu','TbjA619Zap','TbjA619Gmu','TbjA619Cp'):
+    c_src=a619_dir/(c_name+'.c')
+    c_obj=OUT/(c_name+'.o')
+    compile_c(c_src,c_obj,('-std=c11','-I',str(a619_dir)))
+    service_sources.append(c_src)
+    service_objects.append(c_obj)
 # Optional local-only Himax firmware override (never committed to git/CI).
 local_fw=os.environ.get('TBJ607F_TOUCH_FW_C') or str(ROOT/'out/touch-fw/HimaxFirmware.c')
 if Path(local_fw).is_file():
