@@ -261,13 +261,16 @@ void gpuProbeThread(void *, wait_result_t) {
         return;
     }
 
-    struct tbj_a619_zap_ops zapOps = { smcArm64, nullptr, nullptr, s };
-    bool pasOk = tbj_a619_zap_pas_supported(&zapOps);
-    snprintf(line, sizeof(line), "tbj-gpu: s3 fw ready zap=%zu/%zu gmu=%zu sqe=%zu pas_ok=%d",
-        zapMdtLen, zapB02Len, gmuFwLen, sqeFwLen, pasOk ? 1 : 0);
+    uint64_t r64 = 0, r32 = 0;
+    int s64 = smcArm64(s, 0x42000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &r64);
+    int s32 = smcArm64(s, 0x02000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &r32);
+    bool pasOk = (s64 == 0 && r64 != 0u) || (s32 == 0 && r32 != 0u);
+    snprintf(line, sizeof(line),
+        "tbj-gpu: s3 fw=%zu/%zu/%zu/%zu pas=%d s64=%d/%#llx s32=%d/%#llx",
+        zapMdtLen, zapB02Len, gmuFwLen, sqeFwLen, pasOk ? 1 : 0,
+        s64, static_cast<unsigned long long>(r64),
+        s32, static_cast<unsigned long long>(r32));
     gpuLog(line);
-    // Full Stage 3 DMA/SMMU/ZAP/GMU/CP execution plugs in here after Run #34 USB probe confirms
-    // CX rail, adreno_smmu CB ownership, and PAS support on TB-J607F retail bootloader.
     freeProbeState(s);
 }
 

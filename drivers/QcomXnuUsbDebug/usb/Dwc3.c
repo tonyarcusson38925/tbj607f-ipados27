@@ -446,18 +446,22 @@ static int device_event(struct dwc3 *d, unsigned event)
     unsigned i, speed;
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+        int ep0_setup_armed = (d->control_state == CTRL_SETUP && d->active[0]);
         d->configured = d->dtr = d->zlp_pending = 0;
         rx_reset(d);
         if (end_noncontrol(d)) return -4;
         /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
-         * transfer needs ENDTRANSFER before resetting the control state. */
+         * transfer needs ENDTRANSFER before resetting the control state.
+         * Keep an already-armed SETUP TRB alive so CONNECTDONE does not issue
+         * a duplicate STARTTRANSFER on EP0 (DEPCMD status 1 = no resource). */
         if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
         if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
         for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
+        d->active[0] = (uint8_t)ep0_setup_armed;
         wr(d, DWC3_DALEPENA, 3);
         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
         d->control_state = CTRL_SETUP;
-        /* The next CONNECTDONE arms a new SETUP transfer. */
+        /* The next CONNECTDONE arms a new SETUP transfer if none is active. */
         return 0;
     }
     if (event == DWC3_DEVT_CONNECTDONE) {
@@ -471,7 +475,7 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, d->super_speed ? 512 : 64, 1) ||
             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
-        return setup_phase(d);
+        return d->active[0] ? 0 : setup_phase(d);
     }
     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
     return 0;
