@@ -476,7 +476,14 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *map,
     }
     return true;
 }
-extern "C" bool native_legacy_prepare_scanout(void){return mapped;}
+extern "C" bool tbj_gpu_core_wait_idle(uint64_t timeout_ns) __attribute__((weak_import));
+extern "C" void tbj_gpu_core_flush_desc(IOMemoryDescriptor *mem, uint64_t size) __attribute__((weak_import));
+extern "C" bool native_legacy_prepare_scanout(void){
+    if(mapped && &tbj_gpu_core_wait_idle){
+        (void)tbj_gpu_core_wait_idle(500000000ull);
+    }
+    return mapped;
+}
 extern "C" void native_legacy_registration_observed(IOService *){stage("family service registered",0);}
 extern "C" void native_legacy_client_enter(task_t,uint32_t type){
     if(clients++<16){
@@ -497,7 +504,9 @@ extern "C" void native_legacy_swap_validation_observed(bool ok,unsigned reason,c
             const uint32_t fmt=native_legacy_surface_format(obj),planes=native_legacy_surface_planes(obj);
             IOMemoryDescriptor *desc=native_legacy_surface_descriptor(obj);
             uint32_t px[4]={};
+            if(&tbj_gpu_core_wait_idle)(void)tbj_gpu_core_wait_idle(500000000ull);
             if(desc && stride && h && (h/2)*stride+16<=desc->getLength() && desc->prepare()==kIOReturnSuccess){
+                if(&tbj_gpu_core_flush_desc)tbj_gpu_core_flush_desc(desc,desc->getLength());
                 desc->readBytes((h/2)*stride,px,sizeof(px));
                 desc->complete();
             }

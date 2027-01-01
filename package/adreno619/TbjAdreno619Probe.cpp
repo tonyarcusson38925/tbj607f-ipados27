@@ -1249,6 +1249,27 @@ extern "C" uint64_t tbj_gpu_core_timestamp(void) {
     return t;
 }
 
+extern "C" bool tbj_gpu_core_wait_idle(uint64_t timeout_ns) {
+    if (!tbj_gpu_core_ready()) return true;
+    IOLockLock(gCoreLock);
+    uint32_t target = gCoreState->cpSt.fence;
+    IOLockUnlock(gCoreLock);
+    if (target == 0u) return true;
+    return tbj_gpu_core_wait_fence(target, timeout_ns);
+}
+
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    if (!tbj_gpu_core_ready()) return false;
+    IOLockLock(gCoreLock);
+    ProbeState *s = gCoreState;
+    uint32_t sub = s->cpSt.fence;
+    uint32_t ret = tbj_a619_cp_retired_fence(&s->cpSt, &s->cpOps);
+    IOLockUnlock(gCoreLock);
+    if (submitted) *submitted = sub;
+    if (retired) *retired = ret;
+    return true;
+}
+
 extern "C" void tbj_gpu_core_status(uint64_t *faults, uint64_t *suspends) {
     if (!gCoreLock) {
         if (faults) *faults = 0u;

@@ -43,6 +43,9 @@ uint32_t tbj_gpu_core_submit(const uint64_t *ib_iovas, const uint32_t *ib_dwords
 /* Poll the fence until retired or the timeout expires (ns; 0 = poll once). */
 bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns);
 
+/* Wait until all currently submitted GPU work has retired (for display scanout sync). */
+bool tbj_gpu_core_wait_idle(uint64_t timeout_ns);
+
 /* GPU always-on counter and fault/suspend counters. */
 uint64_t tbj_gpu_core_timestamp(void);
 void tbj_gpu_core_status(uint64_t *faults, uint64_t *suspends);

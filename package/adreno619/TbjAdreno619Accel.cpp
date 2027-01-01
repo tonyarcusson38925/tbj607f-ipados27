@@ -744,7 +744,7 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
     IOLockUnlock(fLock);
 
     uint32_t subN = __atomic_add_fetch(&gSubmitCount, 1u, __ATOMIC_RELAXED);
-    if (subN <= 5u || subN == 10u || subN == 25u || subN == 50u || subN == 100u || subN == 200u) {
+    if (subN <= 10u || subN == 25u || subN == 50u || subN == 100u || subN == 200u || subN == 500u) {
         char sline[96];
         snprintf(sline, sizeof(sline), "tbj-gpu: s4c sub #%u fence=%u ibs=%u imp=%u",
             subN, fence, bufferCount, importCount);
@@ -970,7 +970,7 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
         return kIOReturnUnsupported;
     }
     uint32_t n = __atomic_add_fetch(&gOpenCount, 1u, __ATOMIC_RELAXED);
-    if (n <= 16u) {
+    if (n <= 24u) {
         char pname[32] = {};
         proc_selfname(pname, sizeof(pname));
         char line[128];
@@ -984,6 +984,7 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
         uc->release();
         return kIOReturnError;
     }
+    uc->setProperty("NativeSandboxGrant", kOSBooleanTrue);
     if (!uc->attach(provider)) {
         uc->release();
         return kIOReturnError;
@@ -1077,7 +1078,16 @@ extern "C" void tbj_adreno619_publish_services(void) {
         accel->setProperty("MetalPluginName", addon ? "NativeAdrenoMetal" : "");
         if (addon) {
             accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
-            accel->setProperty("NativeSandboxGrantProcess", "backboardd");
+            accel->setProperty("NativeSandboxGrantProcess",
+                "backboardd,SpringBoard,PosterBoard,AccessibilityUIS,Preferences,Setup,"
+                "Spotlight,WidgetRenderer,chronod,iconservicesagen,mediaserverd,cameracaptured,"
+                "corebrightnessd,InputUI,kbd,MobileSafari,com.apple.WebKit,Photos,MobileSlideShow,"
+                "Files,Siri,ControlCenter,NotificationCent,SharingUIService,UserEventAgent,"
+                "WindowServer,ScreenTimeAgent,Wallpaper,SystemAperture,LiveActivities,"
+                "PaperBoard,BoardServices,assistantd,PerfPowerService,lsd,AppStore,Calculator,"
+                "Calendar,Clock,Contacts,Maps,Messages,MobileMail,MobileNotes,MobileSMS,"
+                "MobileTimer,Music,News,Reminders,Safari,Settings,Stocks,Tips,VoiceMemos,"
+                "Weather,Health,Home,Books,TV,Freeform,Journal,Passwords,Shortcuts");
         }
         if (accel->attach(platform)) {
             if (accel->start(platform)) {
