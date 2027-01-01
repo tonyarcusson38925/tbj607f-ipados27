@@ -11,6 +11,9 @@ AppleM2ScalerCSCDriver, IOAVFamily, IOHDCPFamily, and IOSurface):
   - _vm_map_page_size: com.apple.iokit.IOGPUFamily (3 call sites)
   - _thread_set_allocation_name: com.apple.iokit.IOGPUFamily (4 call sites)
   - __ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv: com.apple.iokit.IOSurface (1 call site)
+  - _get_system_inshutdown: com.apple.filesystems.apfs (1 GOT slot 0xfffffe000849f6a8;
+    Run #28 matched it at 0xfffffff00b24efb8, Run #31 dropped it to _unixnu_fileset_unmapped
+    raising stubbed functions 17->18)
 
 Also ensures the verified 24A446 data anchor is present:
   - _vnop_listxattr_desc: 4 com.apple.filesystems.apfs vnodeopv_entry_desc slots
@@ -82,6 +85,19 @@ ANCHORS = [
         "evidence": (
             "Emits kdebug trace code 0x05410004 and checks vtable[0xa0] (getLength) against 2; "
             "native uses the exact same 0x05410004 trace code. Resolves com.apple.iokit.IOSurface (1 call site)."
+        ),
+    },
+    {
+        "original": "0xfffffe000b2725b4",
+        "original_size": 16,
+        "original_sha256": "d8a0036ce5b0b7582cc74b1e1160a6bbbb22d602941116199c59ef2d1a8fe4bc",
+        "native_symbol": "_get_system_inshutdown",
+        "evidence": (
+            "bti c; adrp x8, 0xfffffe000b90a000; ldr w0, [x8, #0xb40]; ret (immediately precedes "
+            "_get_system_inuserspacereboot at 0xfffffe000b2725c4; native reads _system_inshutdown at "
+            "0xfffffff00b24efb8 in Run #28 and 0xfffffff00b24efc8 in Run #31). Resolves 1 "
+            "com.apple.filesystems.apfs GOT slot (0xfffffe000849f6a8, fo=0x149b6a8) that Run #31 "
+            "dropped to _unixnu_fileset_unmapped (stubbed functions 17->18)."
         ),
     },
 ]

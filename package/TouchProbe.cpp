@@ -11,9 +11,11 @@
 // Boot-arg: `tbj607f-touch=<stage>` (1..5; optional `tbj607f-touch-hz=<rate>`).
 // No qfprom0 / icc_osm_l3 access.
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <string.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -102,6 +104,8 @@ struct Session {
     int lastRc = 0;
     uint32_t lastLen = 0, xIrq = 0, xGeni = 0, xTx = 0, xRx = 0;
     uint8_t *tx = nullptr, *rx = nullptr, *cfg = nullptr;
+    uint8_t *fwBuf = nullptr;
+    size_t fwBufSize = 0;
     struct hx_bus bus;
     struct hx_chip chip;
     struct hx_fw fw;
@@ -114,7 +118,7 @@ struct Session {
 
 int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
     Session *s = static_cast<Session *>(ctx);
-    int rc = geni_spi_transfer(&s->spi, tx, rx, len, TBJ607F_TOUCH_CS);
+    int rc = geni_spi_transfer(&s->spi, tx, rx, len, 0);
     unsigned i = s->ringN++ % 4;
     s->ringLen[i] = static_cast<uint32_t>(len);
     for (unsigned k = 0; k < 8; ++k) {
@@ -285,7 +289,7 @@ bool openBus(Session &s, unsigned hz) {
 void loopback(Session &s) {
     static const uint8_t pattern[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     geni_spi_setup(&s.spi, GENI_SPI_LOOP, TBJ607F_TOUCH_CS);
-    s.loopRc = geni_spi_transfer(&s.spi, pattern, s.loopRx, sizeof pattern, TBJ607F_TOUCH_CS);
+    s.loopRc = geni_spi_transfer(&s.spi, pattern, s.loopRx, sizeof pattern, 0);
     if (!s.loopRc && memcmp(pattern, s.loopRx, sizeof pattern)) s.loopRc = 1;
     geni_spi_setup(&s.spi, 0, TBJ607F_TOUCH_CS);
 }
@@ -371,9 +375,28 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 3;
         rows(*s);
         if (stage < 4) break;
-        if (!native_touch_firmware_size) { fail(8, -2); break; }
+        const uint8_t *fwPtr = native_touch_firmware;
+        size_t fwSize = native_touch_firmware_size;
+        // Prefer locally injected /chosen/tbj607f-touch-fw in ADT (keeps public CI free of proprietary blobs).
+        // Copy into persistent IOMalloc buffer so safeResumeReload() never hits a released OSData.
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *fwData = OSDynamicCast(OSData, chosen->getProperty("tbj607f-touch-fw"));
+            if (fwData && fwData->getLength() > 0 && fwData->getLength() <= HX_FW_MAX) {
+                const size_t sz = fwData->getLength();
+                s->fwBuf = static_cast<uint8_t *>(IOMalloc(sz));
+                if (s->fwBuf) {
+                    memcpy(s->fwBuf, fwData->getBytesNoCopy(), sz);
+                    s->fwBufSize = sz;
+                    fwPtr = s->fwBuf;
+                    fwSize = s->fwBufSize;
+                }
+            }
+            chosen->release();
+        }
+        if (!fwSize) { fail(8, -2); break; }
         mark(*s, 8);
-        s->fwRc = hx_fw_parse(&s->fw, native_touch_firmware, native_touch_firmware_size, s->cfg, HX_CFG_MAX);
+        s->fwRc = hx_fw_parse(&s->fw, fwPtr, fwSize, s->cfg, HX_CFG_MAX);
         if (s->fwRc) { fail(8, s->fwRc); break; }
         mark(*s, 9);
         r = hx_download(&s->chip, &s->fw, s->cfg);

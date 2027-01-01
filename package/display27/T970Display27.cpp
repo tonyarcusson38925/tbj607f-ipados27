@@ -248,6 +248,7 @@ extern "C" TBJ_STUB void t970_adsp_start(void) {}
 extern "C" TBJ_STUB void t970_bluetooth_start(void) {}
 extern "C" TBJ_STUB void t970_audio_start(void) {}
 extern "C" TBJ_STUB void t970_battery_start(void) {}
+extern "C" TBJ_STUB void tbj_battery_start(void) {}
 extern "C" TBJ_STUB void sheng_cpufreq_probe(void) {}
 extern "C" TBJ_STUB void sheng_cpufreq_poll(void) {}
 // CpuFreqProbe's votes and its temperature limit: BootProgress.c called this once a second on iPadOS 17.
@@ -301,7 +302,9 @@ extern "C" void native_legacy_display_late_probe(void) {
         thread_t t=nullptr;if(kernel_thread_start(usbLog,nullptr,&t)==KERN_SUCCESS)thread_deallocate(t);
     }
     if(native_adreno_publish_metal)native_adreno_publish_metal();
-    t970_touch_hid27_start();   // package/touch27
+    t970_touch_hid27_start();   // package/touch27 (tbj607f-touch=1..5)
+    tbj_battery_start();        // package/TbjBattery.cpp (real bq27541 + SPMI observer; t970-battery=1 or tbj607f-battery=1)
+    if (native_backlight_probe) native_backlight_probe(); // package/BacklightProbe.cpp (SGM37603 @ i2c7; tbj607f-bl=0..4096)
     unsigned restart=0;
     if(PE_parse_boot_argn("t970-restart-test",&restart,sizeof(restart)) && restart){
         thread_t t=nullptr;
@@ -476,7 +479,8 @@ extern "C" void native_legacy_swap_validation_observed(bool ok,unsigned reason,c
     }
 }
 extern "C" void native_legacy_transfer_observed(IOReturn result,const void *,uint64_t){
-    if(frames++<16){
+    const uint64_t f=frames++;
+    if(f<16 || (f<=128 && (f%8)==0)){
         const uint64_t offers=native_gop_gpu_offers;
         const bool usedGpu=(offers!=lastGpuOffers);
         lastGpuOffers=offers;

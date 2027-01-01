@@ -12,7 +12,8 @@ void native_legacy_display_late_probe(void) {}
 #endif
 __attribute__((weak)) void boot_progress_poll(void);
 __attribute__((weak)) void boot_progress_poll(void) {}
-void native_touch_probe(void) {}
+__attribute__((weak)) void native_touch_probe(void);
+__attribute__((weak)) void native_touch_probe(void) {}
 #if !XNU_NATIVE_LEGACY_DISPLAY
 void native_backlight_probe(void) {}
 #endif

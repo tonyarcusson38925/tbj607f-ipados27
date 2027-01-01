@@ -494,19 +494,50 @@ run([shutil.which('llvm-objcopy') or '/usr/bin/llvm-objcopy','--remove-section=_
      '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',gop_obj,gop_late])
 for filename in ('T970Display27','T970Support27'):
     compile_cpp(DEVICE/'package/display27'/(filename+'.cpp'),OUT/(filename+'.o'))
-hid_objects, hid_sources = [], []
-# Minimal TB-J607F Stage 2 services: backlight core + KeyStore stand-in (for SpringBoard lock screen).
-service_sources=[DEVICE/'package'/(name+'.cpp') for name in ('BacklightProbe','KeyStoreProbe')]
+# HIDDriverKit's generated IOHIDDevice.h, from the DriverKit SDK of this Xcode.
+sdk_headers = OUT/'driverkit-include'
+sdk_headers.mkdir(exist_ok=True)
+if not (sdk_headers/'HIDDriverKit').is_symlink():
+    frameworks = Path(run(['xcrun','--sdk','driverkit','--show-sdk-path'],text=True).strip())/'System/DriverKit/System/Library/Frameworks'
+    (sdk_headers/'HIDDriverKit').symlink_to(frameworks/'HIDDriverKit.framework/Headers')
+hid_objects, hid_sources = stage_touch(sdk_headers)
+# TB-J607F real Stage 2-4 services:
+#   - GeniI2c (QUPv3_1 polling FIFO for i2c7 sgm-bl + i2c10 bq27541)
+#   - BacklightProbe (SGM37603 @ i2c7) + TbjBattery (TI bq27541 @ i2c10 + read-only PM7250B SPMI observer)
+#   - KeyStoreProbe + AppleKeyStoreState
+#   - TouchProbe + GeniSpi + HimaxProtocol (FW loaded from /chosen/tbj607f-touch-fw or optional local HimaxFirmware.c)
+service_sources=[DEVICE/'package'/(name+'.cpp') for name in ('GeniI2c','BacklightProbe','KeyStoreProbe','TouchProbe')]
 service_objects=[]
 for service_source in service_sources:
     service_obj=OUT/(service_source.stem+'.o')
     compile_cpp(service_source,service_obj,('-I',str(DEVICE/'package'),'-Wno-deprecated-volatile','-DT970_IPADOS27=1'))
     service_objects.append(service_obj)
+for c_name in ('GeniSpi','HimaxProtocol'):
+    c_src=DEVICE/'package'/(c_name+'.c')
+    c_obj=OUT/(c_name+'.o')
+    compile_c(c_src,c_obj,('-std=c11','-I',str(DEVICE/'package')))
+    service_sources.append(c_src)
+    service_objects.append(c_obj)
+# Optional local-only Himax firmware override (never committed to git/CI).
+local_fw=os.environ.get('TBJ607F_TOUCH_FW_C') or str(ROOT/'out/touch-fw/HimaxFirmware.c')
+if Path(local_fw).is_file():
+    fw_obj=OUT/'HimaxFirmware.o'
+    compile_c(Path(local_fw),fw_obj,('-std=c11',))
+    service_objects.append(fw_obj)
 # The key store class (component AppleKeyStoreState): registered by KeyStoreProbe when it is asked for, as in build-gop-legacy-display.py.
 keystore_dir=ROOT/'build/apple-key-store-state'
 run([shutil.which('llvm-objcopy'),'--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keystore_dir/'NativeKeyStoreEvents.o',OUT/'NativeKeyStoreEvents.late.o'])
 service_objects.append(OUT/'NativeKeyStoreEvents.late.o')
+# Real TI bq27541 + read-only PM7250B SPMI IOPMPowerSource (falls back to safe placeholder 80%/ext=1 if i2c10 fails).
+battery_source=DEVICE/'package/TbjBattery.cpp'
+battery_obj=OUT/'TbjBattery.o'
+battery_late=OUT/'TbjBattery.late.o'
+compile_cpp(battery_source,battery_obj,('-I',str(DEVICE/'package'),'-Wno-deprecated-volatile','-DT970_IPADOS27=1'))
+run([shutil.which('llvm-objcopy') or '/usr/bin/llvm-objcopy','--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_TbjBattery.cpp',battery_obj,battery_late])
+service_objects.append(battery_late)
+service_sources.append(battery_source)
 archive=OUT/'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run([shutil.which('llvm-ar') or '/usr/bin/llvm-ar','rcs',archive,late,gop_late,OUT/'original-bindings.o',
