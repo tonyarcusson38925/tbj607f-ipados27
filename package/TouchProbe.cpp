@@ -454,6 +454,6 @@ extern "C" void native_touch_probe(void) {
     if (stage > 5) stage = 5;
     native_touch_stage_req = stage;
     thread_t thread = nullptr;
-    if (kernel_thread_start(touchThread, nullptr, &thread) == KERNEL_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_touch_error = -12;
 }
