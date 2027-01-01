@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Default-off staged bring-up probe for TB-J607F Adreno 619 (SM7225 / lagoon).
-// Boot-arg: `tbj-gpu=<stage>`:
-//   1 = strictly read-only probe (GCC/GPUCC/cmd_db/adreno_smmu/GMU/AO counter)
-//   2 = CX power-on + adreno_smmu CBAR writeability check (restores on failure)
-//   3 = full Stage 3: SMMU CB0/CB1 + RSCC/PDC + GMU + GX/SPTPRAC + HFI + CP/SQE +
-//       ZAP (PAS_INIT_IMAGE/MEM_SETUP/AUTH_AND_RESET) + CP_MEM_WRITE/CACHE_FLUSH_TS
+// Boot-arg: `tbj-gpu=<stage | (flags << 8)>`:
+//   stage 1 = read-only probe
+//   stage 2 = CX power-on + SMMU CBAR writeability check
+//   stage 3 = full Stage 3 (SMMU+RSCC/PDC+GMU+GX+HFI+ZAP+CP/SQE+SELFTEST)
+//   flags (avoid CI rebuilds during bring-up!):
+//     0x0100 = skip rpmh_init (keep bootloader RSCC/PDC state)
+//     0x0200 = skip HFI_H2F_MSG_INIT
+//     0x0400 = run ZAP before CP_ME_INIT
+//     0x0800 = dump cmd-db gfx/mx/cx ARC level arrays
+//     0x1000 = use mid OPP level 192 (430 MHz) instead of 64 (253 MHz)
+//     0x2000 = try 32-bit PAS SMC (0x0200xxxx) if 64-bit fails
 //
 // Firmware is NEVER committed to git; Stage 3 reads local-only ADT /chosen props:
 //   tbj607f-gpu-zap-mdt, tbj607f-gpu-zap-b02, tbj607f-gpu-gmu, tbj607f-gpu-sqe.
@@ -71,6 +77,8 @@ struct ProbeState {
 };
 
 volatile uint32_t gGpuStageReq = 0;
+volatile uint32_t gGpuFlagsReq = 0;
+volatile uint32_t gZapFnidBase = 0x42000000u;
 
 void gpuLog(const char *msg) {
     IOLog("%s\n", msg);
@@ -242,9 +250,13 @@ bool readChosenBlob(IORegistryEntry *chosen, const char *name,
 }
 
 // QCOM SCM SMC with ARM_SMCCC_QUIRK_QCOM_A6 (x0==1 interrupted retry loop).
+// Rewrites 0x4200xxxx fnid prefix to gZapFnidBase when testing 32-bit/fast fallbacks.
 int smcArm64(void *, uint64_t fnid, uint64_t arginfo,
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *res0) {
     uint64_t callId = fnid;
+    if ((fnid & 0xff000000ull) == 0x42000000ull && (fnid & 0x0000ff00ull) == 0x00000200ull) {
+        callId = (static_cast<uint64_t>(gZapFnidBase) & 0xff000000ull) | (fnid & 0x00ffffffull);
+    }
     uint64_t x6 = 0;
     for (unsigned tries = 0; tries < 64; tries++) {
         register uint64_t x0 __asm__("x0") = callId;
@@ -345,13 +357,28 @@ const uint16_t *cmdDbAux(const void *base, size_t sz, const char *name, uint16_t
     return nullptr;
 }
 
+void dumpArcArray(const char *tag, const uint16_t *arr, uint16_t cnt) {
+    char line[160];
+    size_t pos = static_cast<size_t>(snprintf(line, sizeof(line), "tbj-gpu: s3 %s[%u]:", tag, cnt));
+    for (uint16_t i = 0; i < cnt && i < 16u && pos + 8u < sizeof(line); i++) {
+        pos += static_cast<size_t>(snprintf(line + pos, sizeof(line) - pos, " %u", arr[i]));
+    }
+    gpuLog(line);
+}
+
 void pickArcVotes(const void *cmdDbBase, size_t cmdDbSz, uint32_t targetLvl,
-    uint32_t *gxIdx, uint32_t *mxIdx, char *line, size_t cap) {
+    bool dumpAll, uint32_t *gxIdx, uint32_t *mxIdx, char *line, size_t cap) {
     *gxIdx = 0;
     *mxIdx = 0;
-    uint16_t gxCnt = 0, mxCnt = 0;
+    uint16_t gxCnt = 0, mxCnt = 0, cxCnt = 0;
     const uint16_t *gx = cmdDbAux(cmdDbBase, cmdDbSz, "gfx.lvl", &gxCnt);
     const uint16_t *mx = cmdDbAux(cmdDbBase, cmdDbSz, "mx.lvl", &mxCnt);
+    const uint16_t *cx = cmdDbAux(cmdDbBase, cmdDbSz, "cx.lvl", &cxCnt);
+    if (dumpAll) {
+        if (gx && gxCnt) dumpArcArray("gfx", gx, gxCnt);
+        if (mx && mxCnt) dumpArcArray("mx", mx, mxCnt);
+        if (cx && cxCnt) dumpArcArray("cx", cx, cxCnt);
+    }
     uint16_t gxVal = 0;
     if (gx && gxCnt) {
         for (uint16_t i = 0; i < gxCnt; i++) {
@@ -394,6 +421,7 @@ void logSmmuFaults(const struct tbj_a619_smmu_ops *ops,
 
 void gpuProbeThread(void *, wait_result_t) {
     unsigned stage = gGpuStageReq;
+    unsigned flags = gGpuFlagsReq;
     ProbeState *s = static_cast<ProbeState *>(IOMallocZero(sizeof(ProbeState)));
     if (!s) {
         gpuLog("tbj-gpu: alloc ProbeState failed");
@@ -510,12 +538,14 @@ void gpuProbeThread(void *, wait_result_t) {
 
     // 3b: Diagnostic TZ SCM probe (non-blocking — proceeds straight to bring-up).
     uint64_t rA = 0, rB = 0, rC = 0, rD = 0;
+    gZapFnidBase = 0x42000000u;
     int sA = smcArm64(s, 0xc2000601u, 1u, 0x0201u, 0u, 0u, &rA);
     int sB = smcArm64(s, 0x42000601u, 1u, 0x0201u, 0u, 0u, &rB);
     int sC = smcArm64(s, 0xc2000207u, 1u, TBJ_A619_GPU_PAS_ID, 0u, 0u, &rC);
     int sD = smcArm64(s, 0x42000207u, 1u, 1u, 0u, 0u, &rD);
     snprintf(line, sizeof(line),
-        "tbj-gpu: s3 scm avail(c2)=%d/%#llx avail(42)=%d/%#llx pas13(c2)=%d/%#llx pas1(42)=%d/%#llx",
+        "tbj-gpu: s3 flags=%#x scm(c2)=%d/%#llx (42)=%d/%#llx p13(c2)=%d/%#llx p1=%d/%#llx",
+        flags,
         sA, static_cast<unsigned long long>(rA), sB, static_cast<unsigned long long>(rB),
         sC, static_cast<unsigned long long>(rC), sD, static_cast<unsigned long long>(rD));
     gpuLog(line);
@@ -579,15 +609,23 @@ void gpuProbeThread(void *, wait_result_t) {
     static ProbeState *gLiveProbe = nullptr;
     gLiveProbe = s;
 
-    // 3e: Pick real ARC vote indices from cmd-db (start at safe low level 64 = 253 MHz).
+    // 3e: Pick real ARC vote indices from cmd-db (64=253MHz default, 192=430MHz with 0x1000).
+    uint32_t targetLvl = (flags & 0x1000u) ? 192u : 64u;
     uint32_t gxIdx = 0, mxIdx = 0;
     pickArcVotes(reinterpret_cast<const void *>(s->cmdDb.va), static_cast<size_t>(s->cmdDb.size),
-        64u, &gxIdx, &mxIdx, line, sizeof(line));
+        targetLvl, (flags & 0x0800u) != 0u, &gxIdx, &mxIdx, line, sizeof(line));
     gpuLog(line);
 
     // 3f: A619 RPMH/RSCC/PDC init + HFI table + load a619_gmu.bin + start CM3 + GX + HFI.
     struct tbj_a619_gmu_state gmuSt = {};
-    tbj_a619_gmu_rpmh_init(&gmuOps);
+    uint32_t pdcEnPre = mmioRd32(s, TBJ_GMU_PDC_BASE + (TBJ_PDC_GPU_ENABLE_PDC << 2));
+    if ((flags & 0x0100u) != 0u || pdcEnPre == 0x80000001u) {
+        snprintf(line, sizeof(line), "tbj-gpu: s3 rpmh_init skipped (flags=%#x pdc_en=%#x)",
+            flags, pdcEnPre);
+        gpuLog(line);
+    } else {
+        tbj_a619_gmu_rpmh_init(&gmuOps);
+    }
     rc = tbj_a619_gmu_hfi_init(&gmuSt, &gmuOps, s->hfiBuf.va, s->hfiBuf.size,
         static_cast<uint32_t>(kIovaGmuHfi));
     gmuSt.log_iova = static_cast<uint32_t>(kIovaGmuLog);
@@ -623,7 +661,7 @@ void gpuProbeThread(void *, wait_result_t) {
 
     int hfiRc = tbj_a619_gmu_hfi_start(&gmuSt, &gmuOps);
     uint32_t hfiErr = 0;
-    if (hfiRc == 0) {
+    if (hfiRc == 0 && (flags & 0x0200u) == 0u) {
         uint32_t seq = gmuSt.hfi_seq++;
         uint32_t initCmd[5] = { TBJ_HFI_HDR(TBJ_HFI_H2F_MSG_INIT, 5u, seq), 0u, 0u, 0u, 1u };
         int sRc = tbj_a619_gmu_hfi_send(&gmuSt, &gmuOps, initCmd, 5u);
@@ -634,8 +672,34 @@ void gpuProbeThread(void *, wait_result_t) {
         hfiRc, hfiErr, gmuSt.fw_version);
     gpuLog(line);
 
-    // 3g: A619 GPU hardware init + SQE/RB0 + CP_ME_INIT.
+    auto runZap = [&](struct tbj_a619_zap_result &zapRes) -> int {
+        struct tbj_a619_zap_ops zapOps = { smcArm64, zapCopyToPhys, zapZeroPhys, s };
+        static const uint32_t bases[] = { 0x42000000u, 0x02000000u, 0xc2000000u };
+        unsigned startIdx = (flags & 0x2000u) ? 1u : 0u;
+        int zRc = -1;
+        for (unsigned i = startIdx; i < 3u; i++) {
+            gZapFnidBase = bases[i];
+            zRc = tbj_a619_zap_load_and_auth(&zapOps, s->zapMeta.phys,
+                zapMdt, zapMdtLen, zapB02, zapB02Len, &zapRes);
+            snprintf(line, sizeof(line),
+                "tbj-gpu: s3 zap[%#x] rc=%d step=%d smc=%d tz=%#llx segs=%u span=%#llx",
+                bases[i], zRc, zapRes.step, zapRes.smc_rc,
+                static_cast<unsigned long long>(zapRes.tz_res0),
+                zapRes.loadable, static_cast<unsigned long long>(zapRes.span_bytes));
+            gpuLog(line);
+            if (zRc == 0) break;
+        }
+        gZapFnidBase = 0x42000000u;
+        return zRc;
+    };
+
+    // 3g: A619 GPU hardware init + SQE/RB0 + optional early ZAP + CP_ME_INIT.
     tbj_a619_cp_hw_init_a619(&cpOps);
+    struct tbj_a619_zap_result zapRes = {};
+    int zRc = -999;
+    if ((flags & 0x0400u) != 0u) {
+        zRc = runZap(zapRes);
+    }
     struct tbj_a619_cp_state cpSt = {};
     rc = tbj_a619_cp_init(&cpSt, &cpOps,
         reinterpret_cast<uint32_t *>(s->rbBuf.va), kIovaGpuRb,
@@ -644,10 +708,13 @@ void gpuProbeThread(void *, wait_result_t) {
     if (rc == 0) {
         rc = tbj_a619_cp_me_init(&cpSt, &cpOps, 100000u);
     }
-    snprintf(line, sizeof(line), "tbj-gpu: s3 cp_me_init rc=%d rptr=%u wptr=%u rbbm=%#x int=%#x",
+    snprintf(line, sizeof(line),
+        "tbj-gpu: s3 cp_me_init rc=%d rptr=%u wptr=%u rbbm=%#x int=%#x pwr=%#x gmu_ir=%#x",
         rc, mmioRd32(s, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)), cpSt.wptr,
         mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)),
-        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)));
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)),
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_GMU_SPTPRAC_PWR_CLK_STATUS << 2)),
+        mmioRd32(s, TBJ_GPU_BASE + (TBJ_GMU_CM3_FW_INIT_RESULT << 2)));
     gpuLog(line);
     if (rc != 0) {
         logSmmuFaults(&smmuOps, &s->smmuInfo, "cp_me_init");
@@ -655,14 +722,9 @@ void gpuProbeThread(void *, wait_result_t) {
     }
 
     // 3h: ZAP shader authentication + CP_SET_SECURE_MODE(0).
-    struct tbj_a619_zap_ops zapOps = { smcArm64, zapCopyToPhys, zapZeroPhys, s };
-    struct tbj_a619_zap_result zapRes = {};
-    int zRc = tbj_a619_zap_load_and_auth(&zapOps, s->zapMeta.phys,
-        zapMdt, zapMdtLen, zapB02, zapB02Len, &zapRes);
-    snprintf(line, sizeof(line), "tbj-gpu: s3 zap rc=%d step=%d smc=%d tz=%#llx segs=%u span=%#llx",
-        zRc, zapRes.step, zapRes.smc_rc, static_cast<unsigned long long>(zapRes.tz_res0),
-        zapRes.loadable, static_cast<unsigned long long>(zapRes.span_bytes));
-    gpuLog(line);
+    if ((flags & 0x0400u) == 0u) {
+        zRc = runZap(zapRes);
+    }
     if (zRc == 0) {
         int smRc = tbj_a619_cp_set_secure_mode(&cpSt, &cpOps, 0u, 100000u);
         snprintf(line, sizeof(line), "tbj-gpu: s3 set_secure_mode rc=%d rptr=%u wptr=%u",
@@ -694,6 +756,7 @@ extern "C" void tbj_adreno619_probe(void) {
     }
     unsigned stage = val & 0xffu;
     if (stage > 3u) stage = 3u;
+    gGpuFlagsReq = val & ~0xffu;
     gGpuStageReq = stage;
     thread_t thr = nullptr;
     if (kernel_thread_start(gpuProbeThread, nullptr, &thr) == KERN_SUCCESS) {
