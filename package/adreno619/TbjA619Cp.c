@@ -125,6 +125,11 @@ tbj_a619_cp_hw_init_a619(const struct tbj_a619_cp_ops *ops)
 	cp_wr(ops, 0x098du, 0x1u);        /* CP_AHB_CNTL */
 	cp_wr(ops, 0x0500u, 0x1u);        /* RBBM_PERFCTR_CNTL */
 	cp_wr(ops, 0x08d0u, 0x0u);        /* CP_PERFCTR_CP_SEL(0) */
+	/* A619 UBWC 2.0 HBB=14 (linux-7.3.9 ubwc_config.c ubwc_2_0_hbb14). */
+	cp_wr(ops, 0x8e08u, 0x2u);        /* RB_NC_MODE_CNTL   (hbb_lo << 1) */
+	cp_wr(ops, 0xb604u, 0x2u);        /* TPL1_NC_MODE_CNTL (hbb_lo << 1) */
+	cp_wr(ops, 0xae02u, 0x2u);        /* SP_NC_MODE_CNTL   (hbb_lo << 1) */
+	cp_wr(ops, 0x0e01u, 0x00200000u); /* UCHE_MODE_CNTL    (hbb_lo << 21) */
 	cp_wr(ops, 0x001fu, (1u << 30) | 0x3fffffu); /* RBBM_INTERFACE_HANG_INT_CNTL */
 	cp_wr(ops, 0x0e19u, (1u << 7) | 0x1u);       /* UCHE_CLIENT_PF */
 	cp_mb();
@@ -163,6 +168,7 @@ tbj_a619_cp_init(struct tbj_a619_cp_state *st,
 	st->rptr_iova = rptr_iova;
 	st->sqe_iova = sqe_iova;
 	st->wptr = 0u;
+	st->fence = 0u;
 
 	cp_wr(ops, TBJ_RBBM_INT_CLEAR_CMD, ~0u);
 	cp_wr(ops, TBJ_RBBM_INT_0_MASK, 0u);
@@ -222,6 +228,90 @@ tbj_a619_cp_me_init(struct tbj_a619_cp_state *st,
 	return -10;
 }
 
+uint32_t
+tbj_a619_cp_submit_ibs(struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops,
+    const uint64_t *ib_iovas, const uint32_t *ib_dwords, uint32_t count)
+{
+	if (st == NULL || ops == NULL || ops->rd32 == NULL ||
+	    ops->wr32 == NULL || ops->delay_us == NULL ||
+	    st->rb_virt == NULL || st->rptr_virt == NULL ||
+	    ib_iovas == NULL || ib_dwords == NULL) {
+		return 0u;
+	}
+	if (count == 0u || count > 128u) {
+		return 0u;
+	}
+
+	uint32_t wanted = 16u + 4u * count;
+	uint32_t waited = 0u;
+	for (;;) {
+		uint32_t rptr = cp_rd(ops, TBJ_CP_RB_RPTR);
+		uint32_t free = (rptr + TBJ_A619_RB_DWORDS - st->wptr - 1u) &
+		    (TBJ_A619_RB_DWORDS - 1u);
+		if (free >= wanted) break;
+		if (waited >= 200000u) return 0u;
+		ops->delay_us(ops->ctx, 100u);
+		waited += 100u;
+	}
+
+	/* Skip 0 so the first live fence is 1. */
+	if (++st->fence == 0u) st->fence = 1u;
+
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 1u));
+	rb_emit(st, TBJ_PM4_EVENT_CCU_INVALIDATE_DEPTH);
+
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 1u));
+	rb_emit(st, TBJ_PM4_EVENT_CCU_INVALIDATE_COLOR);
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t ib = ib_iovas[i];
+		rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_INDIRECT_BUFFER, 3u));
+		rb_emit(st, (uint32_t)(ib & 0xffffffffu));
+		rb_emit(st, (uint32_t)(ib >> 32));
+		rb_emit(st, ib_dwords[i]);
+	}
+
+	uint64_t ts_iova = st->rptr_iova + 8u;
+	rb_emit(st, tbj_a619_pm4_pkt7(TBJ_PM4_CP_EVENT_WRITE, 4u));
+	rb_emit(st, TBJ_PM4_EVENT_CACHE_FLUSH_TS);
+	rb_emit(st, (uint32_t)(ts_iova & 0xffffffffu));
+	rb_emit(st, (uint32_t)(ts_iova >> 32));
+	rb_emit(st, st->fence);
+
+	if (ops->dcache_clean != NULL) {
+		ops->dcache_clean(ops->ctx, st->rb_virt, TBJ_A619_RB_BYTES);
+	}
+	cp_mb();
+	cp_wr(ops, TBJ_CP_RB_WPTR, st->wptr);
+	return st->fence;
+}
+
+uint32_t
+tbj_a619_cp_retired_fence(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops)
+{
+	if (st == NULL || ops == NULL || st->rptr_virt == NULL) {
+		return 0u;
+	}
+	if (ops->dcache_inv != NULL) {
+		ops->dcache_inv(ops->ctx, st->rptr_virt, 16u);
+	}
+	cp_mb();
+	uint32_t val;
+	__builtin_memcpy(&val, &st->rptr_virt[2], sizeof(val));
+	return val;
+}
+
+bool
+tbj_a619_cp_fence_done(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t fence)
+{
+	if (fence == 0u) return true;
+	int32_t diff = (int32_t)(tbj_a619_cp_retired_fence(st, ops) - fence);
+	return diff >= 0;
+}
+
 int
 tbj_a619_cp_set_secure_mode(struct tbj_a619_cp_state *st,
     const struct tbj_a619_cp_ops *ops, uint32_t mode, uint32_t timeout_us)
@@ -248,6 +338,7 @@ tbj_a619_cp_set_secure_mode(struct tbj_a619_cp_state *st,
 	}
 	return -10;
 }
+
 
 int
 tbj_a619_cp_selftest(struct tbj_a619_cp_state *st,
@@ -308,3 +399,4 @@ tbj_a619_cp_selftest(struct tbj_a619_cp_state *st,
 	}
 	return -10;
 }
+

@@ -64,6 +64,7 @@
 #define PTE_AP_RW_ALL           (1ull << 6)  /* AP[2:1]=01: EL1/EL0 RW (ARM_LPAE_PTE_AP_UNPRIV) */
 #define PTE_AP_RO_ALL           (3ull << 6)  /* AP[2:1]=11: EL1/EL0 RO (UNPRIV | RDONLY) */
 #define PTE_SH_ISH              (3ull << 8)
+#define PTE_SH_OSH              (2ull << 8)
 #define PTE_AF                  (1ull << 10)
 #define PTE_PXN                 (1ull << 53)
 #define PTE_UXN                 (1ull << 54)
@@ -144,10 +145,10 @@ tbj_a619_smmu_domain_init(const struct tbj_a619_smmu_ops *ops,
 	return 0;
 }
 
-int
-tbj_a619_smmu_map_4k(const struct tbj_a619_smmu_ops *ops,
+static int
+tbj_a619_smmu_map_4k_impl(const struct tbj_a619_smmu_ops *ops,
     struct tbj_a619_smmu_domain *dom, uint64_t iova, uint64_t phys,
-    bool read_only, bool device_mem)
+    bool read_only, bool device_mem, bool writeback, uint32_t shareability)
 {
 	if (ops == NULL || ops->alloc_pt_page == NULL || dom == NULL || dom->l1_virt == NULL) {
 		return -1;
@@ -209,9 +210,65 @@ tbj_a619_smmu_map_4k(const struct tbj_a619_smmu_ops *ops,
 		}
 	}
 
-	uint64_t attr = device_mem ? PTE_ATTR_DEVICE : (PTE_ATTR_NORMAL | PTE_SH_ISH);
+	uint64_t attr;
+	if (device_mem) {
+		attr = PTE_ATTR_DEVICE;
+	} else if (writeback) {
+		attr = PTE_ATTR_NORMAL |
+		    ((shareability == 2u) ? PTE_SH_OSH : PTE_SH_ISH);
+	} else {
+		attr = PTE_ATTR_NC;
+	}
 	uint64_t ap = read_only ? PTE_AP_RO_ALL : PTE_AP_RW_ALL;
 	l3[l3_idx] = (phys & PTE_ADDR_MASK) | attr | ap | PTE_AF | PTE_PXN | PTE_UXN | PTE_PAGE | PTE_VALID;
+	if (ops->dcache_clean != NULL) {
+		ops->dcache_clean(ops->ctx, &l3[l3_idx], sizeof(uint64_t));
+	}
+	return 0;
+}
+
+int
+tbj_a619_smmu_map_4k(const struct tbj_a619_smmu_ops *ops,
+    struct tbj_a619_smmu_domain *dom, uint64_t iova, uint64_t phys,
+    bool read_only, bool device_mem)
+{
+	return tbj_a619_smmu_map_4k_impl(ops, dom, iova, phys,
+	    read_only, device_mem, !device_mem, 3u);
+}
+
+int
+tbj_a619_smmu_map_4k_attr(const struct tbj_a619_smmu_ops *ops,
+    struct tbj_a619_smmu_domain *dom, uint64_t iova, uint64_t phys,
+    bool read_only, bool writeback, uint32_t shareability)
+{
+	return tbj_a619_smmu_map_4k_impl(ops, dom, iova, phys,
+	    read_only, false, writeback, shareability);
+}
+
+int
+tbj_a619_smmu_unmap_4k(const struct tbj_a619_smmu_ops *ops,
+    struct tbj_a619_smmu_domain *dom, uint64_t iova)
+{
+	if (ops == NULL || ops->pt_phys_to_virt == NULL || dom == NULL || dom->l1_virt == NULL) {
+		return -1;
+	}
+	if (iova >= TBJ_A619_VA_END || (iova & 0xfffu) != 0u) {
+		return -2;
+	}
+
+	uint32_t l1_idx = (uint32_t)((iova >> 30) & 0x1ffu);
+	uint32_t l2_idx = (uint32_t)((iova >> 21) & 0x1ffu);
+	uint32_t l3_idx = (uint32_t)((iova >> 12) & 0x1ffu);
+
+	uint64_t *l1 = (uint64_t *)dom->l1_virt;
+	if ((l1[l1_idx] & PTE_VALID) == 0u) return 0;
+	uint64_t *l2 = (uint64_t *)ops->pt_phys_to_virt(ops->ctx, l1[l1_idx] & PTE_ADDR_MASK);
+	if (l2 == NULL) return -3;
+	if ((l2[l2_idx] & PTE_VALID) == 0u) return 0;
+	uint64_t *l3 = (uint64_t *)ops->pt_phys_to_virt(ops->ctx, l2[l2_idx] & PTE_ADDR_MASK);
+	if (l3 == NULL) return -4;
+
+	l3[l3_idx] = 0ull;
 	if (ops->dcache_clean != NULL) {
 		ops->dcache_clean(ops->ctx, &l3[l3_idx], sizeof(uint64_t));
 	}

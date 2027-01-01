@@ -531,6 +531,59 @@ for c_name in ('TbjA619Power','TbjA619Smmu','TbjA619Zap','TbjA619Gmu','TbjA619Cp
     compile_c(c_src,c_obj,('-std=c11','-I',str(a619_dir)))
     service_sources.append(c_src)
     service_objects.append(c_obj)
+# Stage 4A live GPU services: late-staged AGXAccelerator (: IOAcceleratorES) + NativeAdrenoGpuPublished.
+accel_abi_path=ROOT/'scripts/data/ioaccelerator-base-abi-24A446.json'
+accel_abi=json.loads(accel_abi_path.read_text())
+require(accel_abi['instance_bytes']==136 and accel_abi['virtual_entries']==168 and
+        accel_abi['operational_overrides']==[] and int(accel_abi['collection_slide'],16)==slide,
+        'Unexpected IOAcceleratorES 24A446 ABI fixture')
+a619_accel=a619_dir/'TbjAdreno619Accel.cpp'
+a619_accel_obj=OUT/'TbjAdreno619Accel.o'
+compile_cpp(a619_accel,a619_accel_obj,('-I',str(a619_dir),'-Wno-deprecated-volatile',
+                                        '-Wno-overloaded-virtual','-DT970_IPADOS27=1'))
+accel_raw=a619_accel_obj.read_bytes()
+accel_img=macho(accel_raw)
+accel_st=next(p for c,p,_ in accel_img['commands'] if c==2)
+accel_sy,accel_cnt,accel_strs,_=struct.unpack_from('<4I',accel_raw,accel_st+8)
+accel_undef=set()
+for i in range(accel_cnt):
+    ix,kind,_,_,_=struct.unpack_from('<IBBHQ',accel_raw,accel_sy+16*i)
+    nm=accel_raw[accel_strs+ix:accel_raw.index(b'\0',accel_strs+ix)].decode()
+    if kind==1 and '15IOAcceleratorES' in nm:
+        accel_undef.add(nm)
+accel_bindings={
+    '__ZN15IOAcceleratorESC2EPK11OSMetaClass':int(accel_abi['protected_compatible_constructor_aliases'][0],16)+slide,
+    '__ZN15IOAcceleratorESD2Ev':int(accel_abi['nondeleting_destructor'],16)+slide,
+    '__ZN15IOAcceleratorES10gMetaClassE':int(accel_abi['metaclass'],16)+slide,
+}
+require(accel_undef<=set(accel_bindings) and bool(accel_undef & set(accel_bindings)),
+        'Unexpected IOAcceleratorES imports: '+', '.join(sorted(accel_undef-set(accel_bindings))))
+accel_text,accel_addrs='.text\n.p2align 2\n',''
+for nm,addr in sorted(accel_bindings.items()):
+    if nm not in accel_undef:
+        continue
+    if nm.endswith('gMetaClassE'):
+        accel_addrs+=f'.globl {nm}\n.set {nm}, {addr:#x}\n'
+    else:
+        accel_addrs+=f'.globl {nm}.original\n.set {nm}.original, {addr:#x}\n'
+        accel_text+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+for stem,asm in (('a619-accel-bindings',accel_text),('a619-accel-addresses',accel_addrs)):
+    sf,of=OUT/(stem+'.S'),OUT/(stem+'.o')
+    sf.write_text(asm)
+    run([r['arguments'][0],'-target',TRIPLE,'-c',sf,'-o',of])
+    service_objects.append(of)
+a619_accel_late=OUT/'TbjAdreno619Accel.late.o'
+run([shutil.which('llvm-objcopy') or '/usr/bin/llvm-objcopy',
+     '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_TbjAdreno619Accel.cpp',
+     a619_accel_obj,a619_accel_late])
+def _text_only(data):
+    return [s['name'] and data[s['fileoff']:s['fileoff']+s['size']]
+            for g in macho(data)['segments'] for s in g['sections'] if s['name']=='__text']
+require(_text_only(accel_raw)==_text_only(a619_accel_late.read_bytes()),
+        'Late staging preserves TbjAdreno619Accel instructions')
+service_sources.append(a619_accel)
+service_objects.append(a619_accel_late)
 # Optional local-only Himax firmware override (never committed to git/CI).
 local_fw=os.environ.get('TBJ607F_TOUCH_FW_C') or str(ROOT/'out/touch-fw/HimaxFirmware.c')
 if Path(local_fw).is_file():

@@ -61,6 +61,19 @@ int tbj_a619_smmu_map_4k(const struct tbj_a619_smmu_ops *ops,
     struct tbj_a619_smmu_domain *dom, uint64_t iova, uint64_t phys,
     bool read_only, bool device_mem);
 
+/*
+ * Map one 4 KiB page with explicit cacheability/shareability.
+ * writeback=false -> Normal NC (MAIR idx 0), writeback=true -> Normal WB (MAIR idx 1).
+ * shareability=2 -> OSH, else ISH.  device_mem=true overrides to Device.
+ */
+int tbj_a619_smmu_map_4k_attr(const struct tbj_a619_smmu_ops *ops,
+    struct tbj_a619_smmu_domain *dom, uint64_t iova, uint64_t phys,
+    bool read_only, bool writeback, uint32_t shareability);
+
+/* Unmap one 4 KiB page (clears L3 descriptor and cleans cache line). */
+int tbj_a619_smmu_unmap_4k(const struct tbj_a619_smmu_ops *ops,
+    struct tbj_a619_smmu_domain *dom, uint64_t iova);
+
 /* Program SMR/S2CR/CBAR/CBA2R/TTBR0/TCR/MAIR0/SCTLR for one domain (stage-1 4K). */
 int tbj_a619_smmu_attach(const struct tbj_a619_smmu_ops *ops,
     const struct tbj_a619_smmu_info *info,

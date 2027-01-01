@@ -34,6 +34,12 @@ extern "C" {
 #define TBJ_CP_SQE_CNTL                 0x0808u
 #define TBJ_CP_SQE_INSTR_BASE_LO        0x0830u
 #define TBJ_CP_SQE_INSTR_BASE_HI        0x0831u
+#define TBJ_CP_HW_FAULT                 0x0821u
+#define TBJ_CP_INTERRUPT_STATUS         0x0823u
+#define TBJ_CP_PROTECT_STATUS           0x0824u
+#define TBJ_CP_IB1_BASE_LO              0x0928u
+#define TBJ_CP_IB1_BASE_HI              0x0929u
+#define TBJ_CP_IB1_REM_SIZE             0x092au
 #define TBJ_CP_ALWAYS_ON_COUNTER_LO     0x0980u
 #define TBJ_CP_ALWAYS_ON_COUNTER_HI     0x0981u
 
@@ -44,7 +50,10 @@ extern "C" {
 #define TBJ_PM4_CP_EVENT_WRITE          0x46u
 #define TBJ_PM4_CP_ME_INIT              0x48u
 #define TBJ_PM4_CP_SET_SECURE_MODE      0x66u
+#define TBJ_PM4_CP_INDIRECT_BUFFER      0x3fu
 #define TBJ_PM4_EVENT_CACHE_FLUSH_TS    0x04u
+#define TBJ_PM4_EVENT_CCU_INVALIDATE_DEPTH  24u
+#define TBJ_PM4_EVENT_CCU_INVALIDATE_COLOR  25u
 
 /* Ringbuffer defaults (32 KiB ring = 8192 dwords, blksize = 32 bytes) */
 #define TBJ_A619_RB_BYTES               (32u * 1024u)
@@ -67,6 +76,7 @@ struct tbj_a619_cp_state {
 	uint64_t rptr_iova;
 	uint64_t sqe_iova;      /* GPU-mapped a630_sqe.fw (read-only in CB0) */
 	uint32_t wptr;          /* current write index in dwords */
+	uint32_t fence;         /* last submitted fence value */
 };
 
 /* Compute PM4 odd parity bit (Linux adreno_gpu.h PM4_PARITY). */
@@ -106,6 +116,22 @@ int tbj_a619_cp_me_init(struct tbj_a619_cp_state *st,
  */
 int tbj_a619_cp_selftest(struct tbj_a619_cp_state *st,
     const struct tbj_a619_cp_ops *ops, uint32_t sentinel, uint32_t timeout_us);
+
+/*
+ * Submit one or more indirect buffers with CCU invalidates before and a
+ * CACHE_FLUSH_TS fence write after.  Returns fence value, or 0 on ring full.
+ */
+uint32_t tbj_a619_cp_submit_ibs(struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops,
+    const uint64_t *ib_iovas, const uint32_t *ib_dwords, uint32_t count);
+
+/* Read last retired fence value from the RPTR shadow page (dword @ +8). */
+uint32_t tbj_a619_cp_retired_fence(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops);
+
+/* True when the requested fence has retired (wrap-safe compare). */
+bool tbj_a619_cp_fence_done(const struct tbj_a619_cp_state *st,
+    const struct tbj_a619_cp_ops *ops, uint32_t fence);
 
 #ifdef __cplusplus
 }
