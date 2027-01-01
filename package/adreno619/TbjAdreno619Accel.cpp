@@ -82,6 +82,20 @@ static uint64_t gWiredBytes = 0;
 static IOLock *gWiredLock = nullptr;
 static volatile uint32_t gOpenCount = 0;
 static volatile uint32_t gMarkCount = 0;
+static char gStreamBuf[68];
+static uint32_t gStreamLen = 0;
+static uint32_t gStreamLogged = 0;
+
+static void flushStreamText() {
+    if (gStreamLen > 0 && gStreamLogged < 16u) {
+        gStreamBuf[gStreamLen] = '\0';
+        char sline[96];
+        snprintf(sline, sizeof(sline), "tbj-gpu: s4c txt: %s", gStreamBuf);
+        accelLog(sline);
+        gStreamLogged++;
+    }
+    gStreamLen = 0;
+}
 
 static void accelLog(const char *msg) {
     IOLog("%s\n", msg);
@@ -796,7 +810,20 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
     // creating a user client. Ignore 0x7000..0xffff character/row stream markers.
     if ((type >> 16) == 0x4147u && (type & 0xffffu) != 0u) {
         uint32_t val = type & 0xffffu;
-        if (val < 0x7000u) {
+        if (val == 0x7fffu || val == 0x7ffeu) {
+            flushStreamText();
+        } else if (val >= 0x7000u && val < 0x7100u) {
+            if (gStreamLen < 63u) {
+                gStreamBuf[gStreamLen++] = static_cast<char>(val & 0xffu);
+                if (gStreamLen == 32u || gStreamLen == 56u) {
+                    gStreamBuf[gStreamLen] = '\0';
+                    char sline[96];
+                    snprintf(sline, sizeof(sline), "tbj-gpu: s4c txt+: %s", gStreamBuf);
+                    accelLog(sline);
+                }
+            }
+        } else if (val < 0x7000u) {
+            flushStreamText();
             uint32_t m = __atomic_add_fetch(&gMarkCount, 1u, __ATOMIC_RELAXED);
             if (m <= 32u) {
                 char mline[64];
