@@ -81,6 +81,7 @@ struct Bo {
 static uint64_t gWiredBytes = 0;
 static IOLock *gWiredLock = nullptr;
 static volatile uint32_t gOpenCount = 0;
+static volatile uint32_t gMarkCount = 0;
 
 static void accelLog(const char *msg) {
     IOLog("%s\n", msg);
@@ -790,8 +791,28 @@ static IOReturn openAdrenoUserClient(IOService *provider, task_t owningTask,
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
     if (!tbj_gpu_core_ready()) return kIOReturnNotReady;
+    // Progress markers from NativeAdrenoMetalPlugin (0x4147xxxx, xxxx != 0):
+    // log milestone codes (0x68xx, 0x6Axx, 0x6Exx) and return Unsupported without
+    // creating a user client. Ignore 0x7000..0xffff character/row stream markers.
+    if ((type >> 16) == 0x4147u && (type & 0xffffu) != 0u) {
+        uint32_t val = type & 0xffffu;
+        if (val < 0x7000u) {
+            uint32_t m = __atomic_add_fetch(&gMarkCount, 1u, __ATOMIC_RELAXED);
+            if (m <= 32u) {
+                char mline[64];
+                snprintf(mline, sizeof(mline), "tbj-gpu: s4c mark=%#x", val);
+                accelLog(mline);
+            }
+        }
+        return kIOReturnUnsupported;
+    }
+    // On AGXAccelerator, only serve the Adreno Metal plugin (0x4147) and handoff (0x4148);
+    // refuse Apple IOGPU's type 1 opens cleanly.
+    if (tag[0] == 'A' && type != 0x4147u && type != 0x4148u) {
+        return kIOReturnUnsupported;
+    }
     uint32_t n = __atomic_add_fetch(&gOpenCount, 1u, __ATOMIC_RELAXED);
-    if (n <= 8u) {
+    if (n <= 12u) {
         char line[96];
         snprintf(line, sizeof(line), "tbj-gpu: s4a %s open #%u type=%#x", tag, n, type);
         accelLog(line);
@@ -894,7 +915,7 @@ extern "C" void tbj_adreno619_publish_services(void) {
         // software fallback safely until Stage 4B installs the Metal bundle.
         accel->setProperty("MetalPluginName", addon ? "NativeAdrenoMetal" : "");
         if (addon) {
-            accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalPlugin");
+            accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
             accel->setProperty("NativeSandboxGrantProcess", "backboardd");
         }
         if (accel->attach(platform)) {
