@@ -666,6 +666,40 @@ IOReturn AGXDeviceUserClient::doSubmit(const void *in, uint32_t inSize,
     IOLockUnlock(fLock);
 
     uint32_t subN = __atomic_add_fetch(&gSubmitCount, 1u, __ATOMIC_RELAXED);
+    if (subN == 2u) {
+        IOLockLock(fLock);
+        for (uint32_t i = 0; i < bufferCount && i < 4u; i++) {
+            uint64_t handle = 0, iova = 0, bytes = 0;
+            __builtin_memcpy(&handle, bufs + 24u * i + 0u, 8u);
+            __builtin_memcpy(&iova, bufs + 24u * i + 8u, 8u);
+            __builtin_memcpy(&bytes, bufs + 24u * i + 16u, 8u);
+            Bo *bo = boForLocked(handle);
+            uint32_t w[8] = {};
+            if (bo && bo->kva) {
+                uint64_t off = iova - bo->iova;
+                uint32_t cnt = static_cast<uint32_t>(bytes >> 2);
+                if (cnt > 8u) cnt = 8u;
+                __builtin_memcpy(w, bo->kva + off, cnt * 4u);
+            }
+            char iline[192];
+            snprintf(iline, sizeof(iline),
+                "tbj-gpu: s4c sub2 ib[%u] iova=%#llx dw=%#x w=%08x %08x %08x %08x %08x %08x",
+                i, static_cast<unsigned long long>(iova), static_cast<uint32_t>(bytes >> 2),
+                w[0], w[1], w[2], w[3], w[4], w[5]);
+            accelLog(iline);
+            uint32_t totDw = static_cast<uint32_t>(bytes >> 2);
+            if (bo && bo->kva && totDw > 0xf04u) {
+                uint32_t at = totDw - 0xf04u;
+                uint32_t m[8] = {};
+                __builtin_memcpy(m, bo->kva + (iova - bo->iova) + at * 4ull, 32u);
+                snprintf(iline, sizeof(iline),
+                    "tbj-gpu: s4c sub2 ib[%u]@%#x m=%08x %08x %08x %08x %08x %08x %08x %08x",
+                    i, at, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+                accelLog(iline);
+            }
+        }
+        IOLockUnlock(fLock);
+    }
     if (subN <= 5u || subN == 10u || subN == 25u || subN == 50u || subN == 100u || subN == 200u) {
         char sline[96];
         snprintf(sline, sizeof(sline), "tbj-gpu: s4c sub #%u fence=%u ibs=%u imp=%u",

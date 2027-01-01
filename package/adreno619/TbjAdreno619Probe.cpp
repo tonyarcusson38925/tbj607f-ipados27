@@ -1044,9 +1044,9 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
             if (shouldDump) {
                 gCoreFaults++;
                 ProbeState *s2 = gCoreState;
-                char line[224];
+                char line[256];
                 snprintf(line, sizeof(line),
-                    "tbj-gpu: fault fence=%u poll=%u rp=%u/%u hw=%#x int=%#x prot=%#x ib1=%#x_%08x rem=%#x rbbm=%#x rint=%#x",
+                    "tbj-gpu: fault fence=%u poll=%u rp=%u/%u hw=%#x int=%#x prot=%#x ib1=%#x_%08x/%#x ib2=%#x_%08x/%#x rbbm=%#x",
                     fence, gStallPolls,
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_RB_RPTR << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_RB_WPTR << 2)),
@@ -1056,8 +1056,10 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_IB1_BASE_HI << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_IB1_BASE_LO << 2)),
                     mmioRd32(s2, TBJ_GPU_BASE + (TBJ_CP_IB1_REM_SIZE << 2)),
-                    mmioRd32(s2, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)),
-                    mmioRd32(s2, TBJ_GPU_BASE + (TBJ_RBBM_INT_0_STATUS << 2)));
+                    mmioRd32(s2, TBJ_GPU_BASE + (0x092cu << 2)),
+                    mmioRd32(s2, TBJ_GPU_BASE + (0x092bu << 2)),
+                    mmioRd32(s2, TBJ_GPU_BASE + (0x092du << 2)),
+                    mmioRd32(s2, TBJ_GPU_BASE + (TBJ_RBBM_STATUS << 2)));
                 gpuLog(line);
                 logSmmuFaults(&s2->smmuOps, &s2->smmuInfo, "wait_timeout");
             }
