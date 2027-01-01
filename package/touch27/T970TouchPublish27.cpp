@@ -34,8 +34,8 @@ volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 volatile uint32_t t970_touch_hid27[5];
 // Weak fallback when no local HimaxFirmware.c/HimaxFirmware.o is linked (CI builds without proprietary blobs).
 // Supply a local HimaxFirmware.o via device/scripts/gen-local-touch-fw.py to strongly override both symbols.
-__attribute__((weak)) const uint8_t native_touch_firmware[1] = {0};
-__attribute__((weak)) const uint32_t native_touch_firmware_size = 0;
+__attribute__((weak)) extern const uint8_t native_touch_firmware[1] = {0};
+__attribute__((weak)) extern const uint32_t native_touch_firmware_size = 0;
 }
 
 static void (*volatile gTouchSink)(void *);
