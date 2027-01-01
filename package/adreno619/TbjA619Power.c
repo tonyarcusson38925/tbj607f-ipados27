@@ -34,7 +34,8 @@ configure_gmu_rcg_200mhz(const struct tbj_a619_power_ops *ops)
 #define CBCR_NOC_FSM_MASK       (7u << 28)
 #define CBCR_NOC_FSM_ON         (2u << 28)
 
-/* Fabia Alpha PLL offsets (Linux 7.3.9 drivers/clk/qcom/clk-alpha-pll.c) */
+/* Fabia Alpha PLL offsets & MODE bits (Linux 7.3.9 clk-alpha-pll.c:16-34, 122-133) */
+#define FABIA_MODE              0x00u
 #define FABIA_L_VAL             0x04u
 #define FABIA_USER_CTL          0x0cu
 #define FABIA_USER_CTL_U        0x10u
@@ -46,10 +47,13 @@ configure_gmu_rcg_200mhz(const struct tbj_a619_power_ops *ops)
 #define FABIA_OPMODE            0x2cu
 #define FABIA_FRAC              0x38u
 
+#define FABIA_MODE_OUTCTRL      (1u << 0)
+#define FABIA_MODE_RESET_N      (1u << 2)
+#define FABIA_MODE_UPDATE_BYP   (1u << 23)
+#define FABIA_MODE_LOCK_DET     (1u << 31)
 #define FABIA_OPMODE_STANDBY    0x0u
 #define FABIA_OPMODE_RUN        0x1u
-#define FABIA_LOCK_DET          (1u << 31)
-#define FABIA_OUT_ENABLE        (1u << 0)
+#define FABIA_OUT_MASK          0x7u
 
 /* cmd-db binary format (Linux drivers/soc/qcom/cmd-db.c) */
 #define CMD_DB_MAX_SLV_ID       8u
@@ -216,22 +220,42 @@ static int
 configure_fabia_pll(const struct tbj_a619_power_ops *ops, uint64_t base,
     uint32_t l_val, uint32_t frac_val)
 {
-	/* Values from gpucc-sm6350.c (gpu_cc_pll0_config / gpu_cc_pll1_config) */
-	ops->wr32(ops->ctx, base + FABIA_OPMODE, FABIA_OPMODE_STANDBY);
-	ops->wr32(ops->ctx, base + FABIA_CONFIG_CTL, 0x20485699u);
-	ops->wr32(ops->ctx, base + FABIA_CONFIG_CTL_U, 0x00002067u);
-	ops->wr32(ops->ctx, base + FABIA_TEST_CTL, 0x40000000u);
-	ops->wr32(ops->ctx, base + FABIA_TEST_CTL_U, 0x00000002u);
-	ops->wr32(ops->ctx, base + FABIA_USER_CTL, 0x00000001u);
-	ops->wr32(ops->ctx, base + FABIA_USER_CTL_U, 0x00004805u);
+	/* Verbatim clk_fabia_pll_configure() + alpha_pll_fabia_enable() (clk-alpha-pll.c:1325-1416). */
+	uint32_t mode = ops->rd32(ops->ctx, base + FABIA_MODE);
+	uint32_t opmode = ops->rd32(ops->ctx, base + FABIA_OPMODE);
+	if ((opmode & FABIA_OPMODE_RUN) != 0u && (mode & FABIA_MODE_OUTCTRL) != 0u) {
+		return 0;
+	}
+
 	ops->wr32(ops->ctx, base + FABIA_L_VAL, l_val);
 	ops->wr32(ops->ctx, base + FABIA_FRAC, frac_val);
+	ops->wr32(ops->ctx, base + FABIA_CONFIG_CTL, 0x20485699u);
+	ops->wr32(ops->ctx, base + FABIA_CONFIG_CTL_U, 0x00002067u);
+	ops->wr32(ops->ctx, base + FABIA_USER_CTL, 0x00000001u);
+	ops->wr32(ops->ctx, base + FABIA_USER_CTL_U, 0x00004805u);
+	ops->wr32(ops->ctx, base + FABIA_TEST_CTL, 0x40000000u);
+	ops->wr32(ops->ctx, base + FABIA_TEST_CTL_U, 0x00000002u);
+
+	mode = ops->rd32(ops->ctx, base + FABIA_MODE);
+	mode |= FABIA_MODE_UPDATE_BYP;
+	ops->wr32(ops->ctx, base + FABIA_MODE, mode);
+	mode |= FABIA_MODE_RESET_N;
+	ops->wr32(ops->ctx, base + FABIA_MODE, mode);
+
+	/* Enable sequence: clear OUTCTRL, STANDBY, RESET_N, RUN, poll MODE.LOCK_DET. */
+	mode &= ~FABIA_MODE_OUTCTRL;
+	ops->wr32(ops->ctx, base + FABIA_MODE, mode);
+	ops->wr32(ops->ctx, base + FABIA_OPMODE, FABIA_OPMODE_STANDBY);
+	mode |= FABIA_MODE_RESET_N;
+	ops->wr32(ops->ctx, base + FABIA_MODE, mode);
 	ops->wr32(ops->ctx, base + FABIA_OPMODE, FABIA_OPMODE_RUN);
 
-	for (uint32_t i = 0; i < 100u; i++) {
-		if ((ops->rd32(ops->ctx, base + FABIA_STATUS) & FABIA_LOCK_DET) != 0u) {
+	for (uint32_t i = 0; i < 200u; i++) {
+		if ((ops->rd32(ops->ctx, base + FABIA_MODE) & FABIA_MODE_LOCK_DET) != 0u) {
 			uint32_t uctl = ops->rd32(ops->ctx, base + FABIA_USER_CTL);
-			ops->wr32(ops->ctx, base + FABIA_USER_CTL, uctl | FABIA_OUT_ENABLE);
+			ops->wr32(ops->ctx, base + FABIA_USER_CTL, uctl | FABIA_OUT_MASK);
+			ops->wr32(ops->ctx, base + FABIA_MODE,
+			    ops->rd32(ops->ctx, base + FABIA_MODE) | FABIA_MODE_OUTCTRL);
 			return 0;
 		}
 		ops->delay_us(ops->ctx, 5u);

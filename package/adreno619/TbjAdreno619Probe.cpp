@@ -220,6 +220,15 @@ void gpuProbeThread(void *, wait_result_t) {
             mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_GMU_CMD_RCGR),
             mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_CX_GMU_CBCR));
         gpuLog(line);
+        snprintf(line, sizeof(line),
+            "tbj-gpu: s2 pll0 m=%#x st=%#x op=%#x pll1 m=%#x st=%#x op=%#x",
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x00u),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x24u),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL0_OFF + 0x2cu),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x00u),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x24u),
+            mmioRd32(s, TBJ_GPUCC_BASE + TBJ_GPUCC_PLL1_OFF + 0x2cu));
+        gpuLog(line);
         s->lastErr = rc;
         freeProbeState(s);
         return;

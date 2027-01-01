@@ -1138,13 +1138,14 @@ int qcom_usb_debug_init(void)
     native.status.qcom_result = (uint32_t)result;
 #ifdef QUD_HAS_QUSB2_V2
     if (result == QusbQualified) {
-        int resume_phy = 0;
-        if (t970_qud_phy_wanted ||
+        int resume_phy = 0, force_phy = 0;
+        (void)PE_parse_boot_argn("t970-qud-phy", &force_phy, sizeof(force_phy));
+        if (t970_qud_phy_wanted || force_phy == 1 ||
             (PE_parse_boot_argn("t970-qud-resume", &resume_phy, sizeof(resume_phy)) && resume_phy == 1)) {
             if (!t970_phy_va) t970_phy_va = ml_io_map((vm_offset_t)QUD_QUSB2PHY_BASE, QUD_QUSB2PHY_BYTES);
             if (t970_phy_va) {
                 volatile uint32_t *phy = (volatile uint32_t *)(uintptr_t)t970_phy_va;
-                if (t970_qud_phy_wanted || !((phy[0x1a0u / 4] & 1u) && !(phy[0x210u / 4] & 1u))) {
+                if (t970_qud_phy_wanted || force_phy == 1 || !((phy[0x1a0u / 4] & 1u) && !(phy[0x210u / 4] & 1u))) {
                     (void)t970_hsphy_init(frequency);
                 } else {
                     volatile uint32_t *cfg = (volatile uint32_t *)(uintptr_t)(native.usb_va + 0xf8800u + 0x08u);

@@ -316,9 +316,9 @@ extern "C" void native_legacy_display_late_probe(void) {
             union { uint32_t w[80]; uint64_t q[40]; } raw = {};
             qcom_usb_debug_peek_status(raw.w);
             snprintf(qline, sizeof(qline),
-                     "tbj-qud: ph=%u err=%u core=%d q=%u lease=%u hw0=%#x poll=%u ev=%u",
+                     "tbj-qud: ph=%u err=%u core=%d q=%u hw0=%#x poll=%u lt=%u ta=%#x tb=%#x tr=%u",
                      raw.w[0], raw.w[1], static_cast<int32_t>(raw.w[2]), raw.w[3],
-                     raw.w[6], raw.w[15], raw.w[20], raw.w[21]);
+                     raw.w[15], raw.w[20], raw.w[16], raw.w[17], raw.w[18], raw.w[19]);
             bootlog_stage(qline);
         }
         if (t970_qud_inherited) {
