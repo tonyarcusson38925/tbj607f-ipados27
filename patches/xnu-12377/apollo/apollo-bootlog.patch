@@ -25,7 +25,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/osfmk/arm64/bootlog.c
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,930 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +/*
 + * Boot log in a Linux ramoops console zone with live framebuffer mirror; see bootlog.h.
@@ -73,10 +73,10 @@ index 0000000..1111111
 +static volatile uint32_t bootlog_position;      /* bytes written since the log opened */
 +static volatile uint32_t bootlog_inflight;      /* concurrent bootlog_store writers */
 +static void (*volatile bootlog_usb_poll_fn)(void);
-+extern size_t qcom_usb_debug_write(const void *bytes, size_t count) __attribute__((weak_import));
++#if XNU_QCOM_USB_DEBUG
++extern size_t qcom_usb_debug_write(const void *bytes, size_t count);
 +static void bootlog_usb_line3(const char *a, const char *b, const char *c) {
 +	char buf[256]; size_t n = 0;
-+	if (!&qcom_usb_debug_write) return;
 +	const char *parts[3] = {a, b, c};
 +	for (unsigned k = 0; k < 3; k++) {
 +		if (!parts[k]) continue;
@@ -85,6 +85,9 @@ index 0000000..1111111
 +	if (n == 0 || buf[n - 1] != '\n') buf[n++] = '\n';
 +	(void)qcom_usb_debug_write(buf, n);
 +}
++#else
++static inline void bootlog_usb_line3(const char *a __unused, const char *b __unused, const char *c __unused) {}
++#endif
 +static uint64_t bootlog_deadline;               /* counter value of the timed reset; 0: none */
 +static bool bootlog_panic_reset = true;
 +static bool bootlog_psci_hvc;
