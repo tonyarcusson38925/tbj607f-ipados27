@@ -306,7 +306,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
     for (uint32_t i = 1u; i <= kMaxBos; i++) {
         Bo &bo = fBos[i];
         if (bo.desc && !bo.imported && bo.cpuMapCount > 0 && bo.cpuToken == type) {
-            if (options) *options = kIOMapAnywhere | kIOMapWriteCombineCache;
+            if (options) *options = kIOMapAnywhere | kIOMapCopybackCache;
             if (memory) {
                 bo.desc->retain();
                 *memory = bo.desc;
@@ -396,7 +396,7 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const void *in, uint32_t inSize,
 
     IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
         static_cast<IOOptionBits>(kIOMemoryKernelUserShared) |
-        static_cast<IOOptionBits>(kIOMapWriteCombineCache);
+        static_cast<IOOptionBits>(kIOMapCopybackCache);
     if (req.contiguous == 1u) {
         opts |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
     }
@@ -527,8 +527,10 @@ IOReturn AGXDeviceUserClient::doBoMap(const void *in, uint32_t inSize,
         IOLockUnlock(fLock);
         return kIOReturnBadArgument;
     }
+    bool wb = (!bo->imported) ? true : (req.writeback != 0);
+    uint32_t sh = (!bo->imported) ? 3u : req.shareability;
     int rc = tbj_gpu_core_map_pages(req.iova, bo->desc, bo->bytes,
-        (req.permissions & 2u) == 0, req.writeback != 0, req.shareability);
+        (req.permissions & 2u) == 0, wb, sh);
     if (rc != 0) {
         IOLockUnlock(fLock);
         return kIOReturnError;

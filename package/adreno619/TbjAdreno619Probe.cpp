@@ -884,7 +884,7 @@ extern "C" void tbj_gpu_core_get_params(void *out) {
     p.abi_version = NativeAdrenoAbiVersion;
     p.input_bits = 32u;
     p.output_bits = 36u;
-    p.flags = NativeAdrenoParamsHostImport;
+    p.flags = NativeAdrenoParamsHostImport | NativeAdrenoParamsOwnedCoherent;
     p.max_bo_bytes = 256ull << 20;
     __builtin_memcpy(out, &p, sizeof(p));
 }
@@ -902,7 +902,7 @@ extern "C" void tbj_gpu_core_get_device_info(void *out) {
     info.ubwc_swizzle = 6u;       // UBWC 2.0: LVL2 | LVL3
     info.macrotile_mode = 0u;     // 4-channel
     info.ubwc_version = 2u;       // UBWC 2.0
-    info.flags = NativeAdrenoDeviceClientIova;
+    info.flags = NativeAdrenoDeviceClientIova | NativeAdrenoDeviceCachedCoherent;
     info.reserved = 0u;
     __builtin_memcpy(out, &info, sizeof(info));
 }
