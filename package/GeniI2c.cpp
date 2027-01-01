@@ -18,7 +18,9 @@ constexpr uint64_t kGccSize      = 0x00060000ULL; // covers RCGs 0x22xxx and vot
 constexpr uint64_t kTlmmBase     = 0x0f100000ULL;
 
 // GCC QUPv3_1 vote & CBCR halt registers (gcc-sm6350.c).
-constexpr uint32_t kGccQup1Vote  = 0x52000u;
+constexpr uint32_t kGccGpll0Mode   = 0x00000u;
+constexpr uint32_t kGccGpll0Enable = 0x52010u;
+constexpr uint32_t kGccQup1Vote    = 0x52000u;
 constexpr uint32_t kVoteCore2x   = 1u << 16;
 constexpr uint32_t kVoteCore     = 1u << 17;
 constexpr uint32_t kVoteMAhb     = 1u << 18;
@@ -169,17 +171,34 @@ bool mapDevice(MappedWindow &w, uint64_t phys, uint64_t size) {
     return w.va != nullptr;
 }
 
-bool waitClockUnhalted(volatile uint32_t *gcc, uint32_t cbcrOff) {
+bool waitClockUnhalted(volatile uint32_t *gcc, uint32_t cbcrOff, bool allowHwcg, uint32_t *lastVal) {
+    uint32_t v = 0;
     for (unsigned i = 0; i < 5000; ++i) {
-        if ((mmioRead(gcc, cbcrOff) & kClkOffMask) == 0u) return true;
+        v = mmioRead(gcc, cbcrOff);
+        // Hardware-gated AHB clocks (m_ahb/s_ahb, hwcg_bit=1) may keep CLK_OFF=1 while idle.
+        if ((v & kClkOffMask) == 0u || (allowHwcg && (v & 2u) != 0u)) {
+            if (lastVal) *lastVal = v;
+            return true;
+        }
         IODelay(1);
     }
+    if (lastVal) *lastVal = v;
     return false;
 }
 
 bool enableBusClocks(const BusConfig &cfg) {
     if (!mapDevice(gGcc, kGccBase, kGccSize)) return false;
     volatile uint32_t *gcc = gGcc.va;
+
+    // Ensure GPLL0 is voted on (matches TouchProbe.cpp:221-223).
+    const uint32_t gpllVote = mmioRead(gcc, kGccGpll0Enable);
+    if ((gpllVote & 1u) == 0u) {
+        mmioWrite(gcc, kGccGpll0Enable, gpllVote | 1u);
+        for (unsigned i = 0; i < 10000; ++i) {
+            if ((mmioRead(gcc, kGccGpll0Mode) & kClkOffMask) != 0u) break;
+            IODelay(2);
+        }
+    }
 
     const uint32_t want = kVoteCore2x | kVoteCore | kVoteMAhb | kVoteSAhb | cfg.seVoteBit;
     const uint32_t cur = mmioRead(gcc, kGccQup1Vote);
@@ -198,11 +217,25 @@ bool enableBusClocks(const BusConfig &cfg) {
         }
     }
 
-    return waitClockUnhalted(gcc, kHaltCore2x) &&
-           waitClockUnhalted(gcc, kHaltCore) &&
-           waitClockUnhalted(gcc, kHaltMAhb) &&
-           waitClockUnhalted(gcc, kHaltSAhb) &&
-           waitClockUnhalted(gcc, cfg.seHaltOff);
+    struct Check { uint32_t off; bool hwcg; };
+    const Check checks[5] = {
+        {kHaltCore2x, false},
+        {kHaltCore, false},
+        {kHaltMAhb, true},
+        {kHaltSAhb, true},
+        {cfg.seHaltOff, false},
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        uint32_t val = 0;
+        if (!waitClockUnhalted(gcc, checks[i].off, checks[i].hwcg, &val)) {
+            char line[112];
+            snprintf(line, sizeof(line), "tbj-i2c: %s clk timeout off=0x%x val=0x%x vote=0x%x gpll=0x%x",
+                     cfg.name, checks[i].off, val, mmioRead(gcc, kGccQup1Vote), mmioRead(gcc, kGccGpll0Mode));
+            logMsg(line);
+            return false;
+        }
+    }
+    return true;
 }
 
 void configPin(MappedWindow &w, uint32_t pin, uint8_t muxFunc) {

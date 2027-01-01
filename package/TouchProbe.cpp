@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+extern "C" void bootlog_stage(const char *stage) __attribute__((weak_import));
 extern "C" {
 #include "GeniSpi.h"
 #include "HimaxProtocol.h"
@@ -145,8 +146,19 @@ void busReset(void *ctx, int high) {
 }
 void busSleepMs(void *, unsigned ms) { IOSleep(ms); }
 
+void touchLog(const char *msg) {
+    printf("%s\n", msg);
+    if (&bootlog_stage) bootlog_stage(msg);
+}
+
 void fail(unsigned step, int code) {
-    if (!native_touch_error) { native_touch_step = step; native_touch_error = code ? code : -1; }
+    if (!native_touch_error) {
+        native_touch_step = step;
+        native_touch_error = code ? code : -1;
+        char line[80];
+        snprintf(line, sizeof(line), "tbj-touch: fail step=%u rc=%d", step, native_touch_error);
+        touchLog(line);
+    }
 }
 
 void rows(const Session &s) {
@@ -374,9 +386,11 @@ static void touchThread(void *, wait_result_t) {
         if (r) { fail(7, r); break; }
         native_touch_stage_done = 3;
         rows(*s);
+        touchLog(native_touch_rows[2]);
         if (stage < 4) break;
         const uint8_t *fwPtr = native_touch_firmware;
         size_t fwSize = native_touch_firmware_size;
+        const char *fwSrc = "linked";
         // Prefer locally injected /chosen/tbj607f-touch-fw in ADT (keeps public CI free of proprietary blobs).
         // Copy into persistent IOMalloc buffer so safeResumeReload() never hits a released OSData.
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -390,9 +404,15 @@ static void touchThread(void *, wait_result_t) {
                     s->fwBufSize = sz;
                     fwPtr = s->fwBuf;
                     fwSize = s->fwBufSize;
+                    fwSrc = "adt";
                 }
             }
             chosen->release();
+        }
+        {
+            char line[80];
+            snprintf(line, sizeof(line), "tbj-touch: fw src=%s size=%u", fwSrc, (unsigned)fwSize);
+            touchLog(line);
         }
         if (!fwSize) { fail(8, -2); break; }
         mark(*s, 8);
@@ -403,6 +423,8 @@ static void touchThread(void *, wait_result_t) {
         if (r) { fail(9, r); break; }
         native_touch_stage_done = 4;
         rows(*s);
+        touchLog(native_touch_rows[2]);
+        touchLog(native_touch_rows[0]);
         if (stage < 5) break;
         mark(*s, 10);
         // Patch 0033: flush one stale 68-byte packet from 0x30 before enabling edge-falling latch.
@@ -437,7 +459,17 @@ static void touchThread(void *, wait_result_t) {
             native_touch_valid = native_touch_valid + 1;
             native_touch_frames = native_touch_frames + 1;
             native_touch_contacts = static_cast<uint32_t>(n);
-            if (n > 0) { native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y; }
+            if (n > 0) {
+                native_touch_last_x = pts[0].x;
+                native_touch_last_y = pts[0].y;
+                static unsigned loggedPts;
+                if (loggedPts < 4) {
+                    ++loggedPts;
+                    char line[80];
+                    snprintf(line, sizeof(line), "tbj-touch: pt n=%d x=%d y=%d id=%d", n, pts[0].x, pts[0].y, pts[0].slot);
+                    touchLog(line);
+                }
+            }
             if (static_cast<unsigned>(n) != lastCount || n > 0) publish(static_cast<unsigned>(n), pts);
             lastCount = static_cast<unsigned>(n);
             if ((++rowTick & 15) == 0) rows(*s);
@@ -445,6 +477,10 @@ static void touchThread(void *, wait_result_t) {
     } while (0);
     safeSuspend(*s);
     rows(*s);
+    if (native_touch_error) {
+        touchLog(native_touch_rows[0]);
+        touchLog(native_touch_rows[1]);
+    }
 }
 
 extern "C" void native_touch_probe(void) {

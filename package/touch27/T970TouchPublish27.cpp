@@ -6,6 +6,7 @@
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/libkern.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -18,6 +19,7 @@
 #include "ApolloTouchEdge.h"
 #include <IOKit/IORegistryEntry.h>
 
+extern "C" void bootlog_stage(const char *stage) __attribute__((weak_import));
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" IOService *apolloTouchHidAllocate(void);
 extern "C" IOReturn apolloTouchHidSubmit(IOService *service, const ApolloTouchFrame *frame);
@@ -174,7 +176,15 @@ void buttonSink(void *context, uint32_t mask);
     }
 }
 
-void step(uint32_t n, const char *what) {t970_touch_hid27[0] = n; IOLog("T970 touch HID: %s\n", what);}
+void step(uint32_t n, const char *what) {
+    t970_touch_hid27[0] = n;
+    IOLog("T970 touch HID: %s\n", what);
+    if (&bootlog_stage) {
+        char line[96];
+        snprintf(line, sizeof(line), "tbj-hid[%u]: %s", n, what);
+        bootlog_stage(line);
+    }
+}
 
 bool put(OSDictionary *d, const char *key, OSObject *value) {
     const bool ok = value && d->setObject(key, value);
