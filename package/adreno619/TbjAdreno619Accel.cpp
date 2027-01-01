@@ -34,6 +34,15 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void tbj_accel_static_init(void) __asm__("__GLOBAL__sub_I_TbjAdreno619Accel.cpp");
 void bootlog_stage(const char *stage) __attribute__((weak_import));
+extern volatile int native_gpu_addon_files __attribute__((weak_import));
+extern volatile int native_gpu_addon_written __attribute__((weak_import));
+extern volatile int native_gpu_addon_same __attribute__((weak_import));
+extern volatile int native_gpu_addon_failed __attribute__((weak_import));
+extern volatile int native_gpu_addon_error __attribute__((weak_import));
+extern volatile int native_gpu_addon_stage __attribute__((weak_import));
+extern volatile int native_gpu_addon_status __attribute__((weak_import));
+extern volatile int native_gpu_addon2_stage __attribute__((weak_import));
+extern volatile int native_gpu_addon2_status __attribute__((weak_import));
 }
 
 // Audited 24A446 IOAcceleratorES base class (136 bytes, 168 slots, zero overrides).
@@ -913,4 +922,15 @@ extern "C" void tbj_adreno619_publish_services(void) {
         accelOk ? 1 : 0, pubOk ? 1 : 0,
         addon ? "NativeAdrenoMetal" : "none");
     accelLog(line);
+    if (&native_gpu_addon_files) {
+        IOSleep(5000);
+        char aline[160];
+        snprintf(aline, sizeof(aline),
+            "tbj-gpu: addon files=%d wr=%d same=%d fail=%d err=%d m1=%d/%d m2=%d/%d",
+            native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
+            native_gpu_addon_failed, native_gpu_addon_error,
+            native_gpu_addon_stage, native_gpu_addon_status,
+            native_gpu_addon2_stage, native_gpu_addon2_status);
+        accelLog(aline);
+    }
 }
