@@ -49,6 +49,8 @@ namespace {
 static constexpr uint64_t kIovaGmuHfi  = 0x60010000ull; // CB1 (GMU SID 5), 16 KiB
 static constexpr uint64_t kIovaGmuLog  = 0x60020000ull; // CB1 (GMU SID 5), 16 KiB
 static constexpr uint64_t kIovaGmuDbg  = 0x60030000ull; // CB1 (GMU SID 5), 16 KiB
+static constexpr uint64_t kIovaZeroBase = 0x00000000ull; // CB0 read-only null-CBV zero guard
+static constexpr uint64_t kIovaZeroBytes = 0x00100000ull; // 1 MiB mapped to one 4 KiB zero page
 static constexpr uint64_t kIovaGpuSqe  = 0x01000000ull; // CB0 (GPU SID 0), <= 64 KiB
 static constexpr uint64_t kIovaGpuRb   = 0x01020000ull; // CB0 (GPU SID 0), 32 KiB
 static constexpr uint64_t kIovaGpuRptr = 0x01030000ull; // CB0 (GPU SID 0), 4 KiB
@@ -84,7 +86,7 @@ struct ProbeState {
     DmaBuf ptChunks[kPtChunkMax];
     uint32_t ptChunkCount = 0;
     uint32_t ptChunkUsed = 0;
-    DmaBuf hfiBuf, gmuLogBuf, gmuDbgBuf, zapMeta, sqeBuf, rbBuf, rptrBuf;
+    DmaBuf hfiBuf, gmuLogBuf, gmuDbgBuf, zapMeta, sqeBuf, rbBuf, rptrBuf, zeroBuf;
     struct tbj_a619_power_snapshot pwr;
     struct tbj_a619_smmu_info smmuInfo;
     struct tbj_a619_cp_state cpSt;
@@ -195,6 +197,7 @@ void freeDma(DmaBuf &b) {
 
 void freeProbeState(ProbeState *s, bool keepZapMeta = false) {
     if (!s) return;
+    freeDma(s->zeroBuf);
     freeDma(s->rptrBuf);
     freeDma(s->rbBuf);
     freeDma(s->sqeBuf);
@@ -505,6 +508,17 @@ int mapRange4k(const struct tbj_a619_smmu_ops *ops, struct tbj_a619_smmu_domain 
     return 0;
 }
 
+int mapZeroGuard4k(const struct tbj_a619_smmu_ops *ops, struct tbj_a619_smmu_domain *dom,
+    uint64_t zeroPhys) {
+    size_t pages = static_cast<size_t>(kIovaZeroBytes >> 12);
+    for (size_t i = 0; i < pages; i++) {
+        int rc = tbj_a619_smmu_map_4k_attr(ops, dom, kIovaZeroBase + (i << 12),
+            zeroPhys, true, false, 2u);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 void logSmmuFaults(const struct tbj_a619_smmu_ops *ops,
     const struct tbj_a619_smmu_info *info, const char *tag) {
     char line[128];
@@ -659,7 +673,8 @@ void gpuProbeThread(void *, wait_result_t) {
         !allocDma(0x4000u, s->zapMeta) ||
         !allocDma(0x10000u, s->sqeBuf) ||
         !allocDma(TBJ_A619_RB_BYTES, s->rbBuf) ||
-        !allocDma(4096u, s->rptrBuf)) {
+        !allocDma(4096u, s->rptrBuf) ||
+        !allocDma(4096u, s->zeroBuf)) {
         gpuLog("tbj-gpu: s3 DMA alloc failed");
         freeProbeState(s);
         return;
@@ -703,7 +718,9 @@ void gpuProbeThread(void *, wait_result_t) {
             rGmuDom = tbj_a619_smmu_attach(&smmuOps, &s->smmuInfo, &domGmu);
     }
     if (rGpuDom == 0) {
-        rGpuDom = mapRange4k(&smmuOps, domGpu, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
+        rGpuDom = mapZeroGuard4k(&smmuOps, domGpu, s->zeroBuf.phys);
+        if (rGpuDom == 0)
+            rGpuDom = mapRange4k(&smmuOps, domGpu, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
         if (rGpuDom == 0)
             rGpuDom = mapRange4k(&smmuOps, domGpu, kIovaGpuRb, s->rbBuf.phys, TBJ_A619_RB_BYTES, false);
         if (rGpuDom == 0)
@@ -1026,9 +1043,11 @@ extern "C" void *tbj_gpu_core_vm_create(void) {
     int rc = tbj_a619_smmu_domain_init(&vm->ops, &vm->dom, 0u, 0u, TBJ_ADRENO_SMMU_SID_GPU);
     if (rc == 0) {
         vm->dom.asid = asid;
-        // Map fixed kernel GPU buffers (< 0x10000000) into every client table so SQE/RB/RPTR
-        // remain accessible while CB0 TTBR0 points to this client's page table.
-        rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
+        // Map read-only zero guard [0x0, 0x100000) for null-CBV soft-fault parity
+        // (matching upstream NativeAdrenoGpuContext::createVm) plus fixed kernel buffers.
+        rc = mapZeroGuard4k(&vm->ops, &vm->dom, s->zeroBuf.phys);
+        if (rc == 0)
+            rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuSqe, s->sqeBuf.phys, s->sqeBuf.size, true);
         if (rc == 0)
             rc = mapRange4k(&vm->ops, &vm->dom, kIovaGpuRb, s->rbBuf.phys, TBJ_A619_RB_BYTES, false);
         if (rc == 0)
@@ -1188,9 +1207,13 @@ extern "C" bool tbj_gpu_core_wait_fence(uint32_t fence, uint64_t timeout_ns) {
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now, &curNs);
         if (timeout_ns == 0ull || (curNs - startNs) >= timeout_ns) {
+            // Never treat non-blocking polls (timeout_ns == 0) as GPU faults.
+            if (timeout_ns < 100000000ull) {
+                return false;
+            }
             static uint32_t gStallFence = 0u;
             static uint32_t gStallPolls = 0u;
-            bool shouldDump = (timeout_ns >= 1000000000ull);
+            bool shouldDump = (timeout_ns >= 500000000ull);
             IOLockLock(gCoreLock);
             if (fence == gStallFence) {
                 gStallPolls++;
