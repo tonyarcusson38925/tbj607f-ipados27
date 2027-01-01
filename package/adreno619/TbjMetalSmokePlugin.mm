@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,16 +166,46 @@ static void runSmoke(unsigned port) {
     c.close(c.conn);
 }
 
+static void *smokeThread(void *arg) {
+    unsigned port = (unsigned)(uintptr_t)arg;
+    runSmoke(port);
+    return nullptr;
+}
+
 } // namespace
 
-@interface NativeAdrenoMetalPlugin : NSObject
-- (instancetype)initWithAcceleratorPort:(unsigned)port;
+@interface _MTLDevice : NSObject
+@end
+
+@interface NativeAdrenoMetalPlugin : _MTLDevice
+- (id)initWithAcceleratorPort:(unsigned)port;
 @end
 
 @implementation NativeAdrenoMetalPlugin
-- (instancetype)initWithAcceleratorPort:(unsigned)port {
++ (void)load {
+    // Immediate proof on /dev/ttyACM0 that backboardd dlopen()'d this bundle.
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (!iokit) return;
+    auto matching = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+    auto getSvc = (unsigned (*)(unsigned, void *))dlsym(iokit, "IOServiceGetMatchingService");
+    auto openFn = (IOServiceOpenFn)dlsym(iokit, "IOServiceOpen");
+    auto closeFn = (IOServiceCloseFn)dlsym(iokit, "IOServiceClose");
+    if (!matching || !getSvc || !openFn || !closeFn) return;
+    unsigned svc = getSvc(0, matching("IOAcceleratorES"));
+    if (!svc) return;
+    unsigned c = 0;
+    if (openFn(svc, mach_task_self(), 0x4148, &c) == 0 && c) closeFn(c);
+}
+
+- (id)initWithAcceleratorPort:(unsigned)port {
     if (__sync_bool_compare_and_swap(&gRan, 0, 1)) {
-        runSmoke(port);
+        if (void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL)) {
+            if (auto retain = (int (*)(unsigned))dlsym(iokit, "IOObjectRetain")) retain(port);
+        }
+        pthread_t th;
+        if (pthread_create(&th, nullptr, smokeThread, (void *)(uintptr_t)port) == 0) {
+            pthread_detach(th);
+        }
     }
     return nil;
 }
