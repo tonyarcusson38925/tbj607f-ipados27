@@ -11,12 +11,30 @@ extern int printf(const char *, ...);
  * falling back to console printf only when bootlog symbols are absent in standalone host tests. */
 extern void bootlog_stage(const char *stage);
 extern void bootlog_process(int pid, const char *name, const char *stage);
+extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
+static int tbj_is_exec_spam(const char *s) {
+    /* Suppress repetitive "exec load_machfile enter/returned" lines unless tbj-exec-log=1. */
+    static const char p[] = "exec load_machfile";
+    if (!s) return 0;
+    for (unsigned i = 0; p[i]; ++i) {
+        if (s[i] != p[i]) return 0;
+    }
+    return 1;
+}
 STUB void boot_log_checkpoint(const char *stage);
 STUB void boot_log_checkpoint(const char *stage) { printf("[startup checkpoint] %s\n", stage); bootlog_stage(stage); }
 STUB void boot_progress_stage(const char *stage);
 STUB void boot_progress_stage(const char *stage) { bootlog_stage(stage); }
 STUB void boot_progress_process_stage(int pid, const char *name, const char *text);
-STUB void boot_progress_process_stage(int pid, const char *name, const char *text) { bootlog_process(pid, name, text); }
+STUB void boot_progress_process_stage(int pid, const char *name, const char *text) {
+    static int show_exec = -1;
+    if (show_exec < 0) {
+        unsigned v = 0;
+        show_exec = (PE_parse_boot_argn("tbj-exec-log", &v, sizeof v) && v) ? 1 : 0;
+    }
+    if (!show_exec && tbj_is_exec_spam(text)) return;
+    bootlog_process(pid, name, text);
+}
 /* This board's BootLog.c does not export its refusal text. */
 STUB const char *volatile boot_log_open_refusal = "reason not exported on this board";
 
