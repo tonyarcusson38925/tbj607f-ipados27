@@ -86,6 +86,13 @@ static char gStreamBuf[68];
 static uint32_t gStreamLen = 0;
 static uint32_t gStreamLogged = 0;
 
+static void accelLog(const char *msg) {
+    IOLog("%s\n", msg);
+    if (bootlog_stage) {
+        bootlog_stage(msg);
+    }
+}
+
 static void flushStreamText() {
     if (gStreamLen > 0 && gStreamLogged < 16u) {
         gStreamBuf[gStreamLen] = '\0';
@@ -95,13 +102,6 @@ static void flushStreamText() {
         gStreamLogged++;
     }
     gStreamLen = 0;
-}
-
-static void accelLog(const char *msg) {
-    IOLog("%s\n", msg);
-    if (bootlog_stage) {
-        bootlog_stage(msg);
-    }
 }
 
 static bool wiredTake(uint64_t bytes) {
